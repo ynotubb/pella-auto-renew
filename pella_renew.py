@@ -416,7 +416,7 @@ async def main():
         log("[4/4] 发通知")
         if added:
             msg = (
-                "🇺🇸 Pella 续期通知\n"
+                "🇫🇷  Pella 续期通知\n"
                 f"✅ 续期成功：{claimed} 条链接\n"
                 f"⏱ 到期(UTC)：{expiry0} → {expiry1}\n"
                 f"⏳ 现在 {human_left(expiry1)}\n"
@@ -425,7 +425,7 @@ async def main():
             )
         else:
             msg = (
-                "🇺🇸 Pella 续期通知\n"
+                "🇫🇷  Pella 续期通知\n"
                 "⚠️ 没续上：到期时间没变\n"
                 f"cuty 链接 {len(cuty_links)} 条，成功 {claimed} 条\n"
                 f"⏱ 到期(UTC)：{expiry1 or expiry0}（{human_left(expiry1 or expiry0)}）\n"
