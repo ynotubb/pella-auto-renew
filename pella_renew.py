@@ -364,7 +364,7 @@ async def main():
             log("✗ 没等到 /server/detailed —— cookie 多半失效了，当前 URL:", page.url)
             await page.screenshot(path="login_fail.png")
             tg_send(
-                "🇺🇸 Pella 续期通知\n❌ 续期失败：cookie 已失效（服务器页打不开），请重新导出 PELLA_COOKIE。"
+                "🇫🇷 Pella 续期通知\n❌ 续期失败：cookie 已失效（服务器页打不开），请重新导出 PELLA_COOKIE。"
             )
             await browser.close()
             sys.exit(1)
@@ -384,7 +384,7 @@ async def main():
             log("[2/4] 没有可领链接，直接看时间")
             log("[4/4] 结束")
             tg_send(
-                "🇺🇸 Pella 续期通知\nℹ️ 今天没有 cuty 链接可刷（已领过 / 只剩其它短链，跳过）\n"
+                "🇫🇷 Pella 续期通知\nℹ️ 今天没有 cuty 链接可刷（已领过 / 只剩其它短链，跳过）\n"
                 f"⏱ 到期(UTC)：{expiry0}（{human_left(expiry0)}）\n"
                 f"🖥️ 服务器状态：{st.get('status')}"
             )
