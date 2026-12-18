@@ -59,9 +59,9 @@ jobs:
             git commit -m "Update time $(TZ=Asia/Shanghai date +'%Y-%m-%d %H:%M:%S')"
             git push origin main
           fi
-      # 清理历史运行记录：保留本次运行 + 最近一次成功的运行，其余删除。
-      # 注意：本步骤跑在本次运行内部，本次的 conclusion 此刻仍是 in_progress，
-      # 所以"最近一次成功"指的是上一次跑成功的那条。
+      # 清理历史运行记录：只留本次运行，其余全删（不让记录堆积）。
+      # 本步骤跑在本次运行内部，本次的 conclusion 此刻仍是 in_progress，
+      # 但按 run id 删别的 run 没问题。
       - name: 🧹 清理历史运行记录
         if: always()
         env:
@@ -82,11 +82,7 @@ jobs:
             | sort -k3,3r > runs.tsv
           echo "本 workflow 运行记录共 $(wc -l < runs.tsv) 条"
           KEEP=" $THIS_RUN "
-          LATEST_OK=$(awk -v t="$THIS_RUN" '$2 == "success" && $1 != t {print $1; exit}' runs.tsv)
-          if [ -n "$LATEST_OK" ]; then
-            KEEP="$KEEP$LATEST_OK "
-          fi
-          echo "保留:$KEEP"
+          echo "保留:$KEEP（其余全删）"
           # </dev/null 必须加：gh 会读 stdin，不重定向就会把 runs.tsv 剩下的行吃掉
           while read -r RID CONC CREATED; do
             case "$KEEP" in *" $RID "*) continue ;; esac
