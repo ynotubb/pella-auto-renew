@@ -2,8 +2,8 @@ name: Pella Auto Renew
 
 on:
   schedule:
-    - cron: '30 1 * * *' # 每天 北京时间 06:30
-    - cron: '30 13 * * *' # 每天 北京时间 18:30（备用，同天补领）
+    - cron: '30 7 * * *' # 每天 北京时间 06:30
+    - cron: '30 19 * * *' # 每天 北京时间 18:30（备用，同天补领）
   workflow_dispatch: # 允许手动触发
 
 jobs:
