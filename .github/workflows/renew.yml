@@ -30,6 +30,7 @@ jobs:
           PELLA_COOKIE: ${{ secrets.PELLA_COOKIE }}
           TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
           TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
+          SERVER_ID: ${{ secrets.SERVER_ID }}
         # 短链门禁（ladder + Turnstile）要真浏览器带界面跑，用 xvfb 提供显示
         run: |
           xvfb-run -a python3 pella_renew.py

@@ -37,6 +37,7 @@ cuty 短链广告门禁真走完，最后由 pella 续期页自己把时长加�
 | `PELLA_COOKIE` | 登录 pella 后 DevTools → Application → Cookies 里那个 Clerk 会话 cookie 的值 |
 | `TG_BOT_TOKEN` | Telegram 机器人 token（通知用） |
 | `TG_CHAT_ID` | Telegram 通知目标 chat id |
+| `SERVER_ID` | pella 服务器 id（服务器页 URL `/server/<id>` 里那串）；不填则用默认那台 |
 
 ## 手动触发
 
