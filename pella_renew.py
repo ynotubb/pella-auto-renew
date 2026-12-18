@@ -313,14 +313,36 @@ async def click_restart(page):
         return False
 
 
+def pick_cookie(raw):
+    """Secret 里可能只填值，也可能粘了整段 Cookie 头（a=1; b=2）。
+    整段时只挑会话那个（COOKIE_NAME，退而求其次 __session），其它 cookie 一律不设——
+    __cf_bm 之类绑 IP，硬塞进去反而会被 Cloudflare 挡。"""
+    raw = (raw or "").strip().strip('"').strip("'")
+    if ";" not in raw:
+        if "=" in raw and raw.split("=", 1)[0].strip().strip('"') == COOKIE_NAME:
+            return raw.split("=", 1)[1].strip().strip('"')
+        return raw
+    parts = {}
+    for seg in raw.split(";"):
+        seg = seg.strip()
+        if "=" in seg:
+            k, v = seg.split("=", 1)
+            parts[k.strip()] = v.strip().strip('"')
+    if COOKIE_NAME in parts:
+        return parts[COOKIE_NAME]
+    if "__session" in parts:
+        return parts["__session"]
+    return raw
+
+
 async def main():
-    cookie = (os.environ.get("PELLA_COOKIE") or "").strip()
+    cookie = pick_cookie(os.environ.get("PELLA_COOKIE"))
     if not cookie:
         log("缺少 PELLA_COOKIE")
         sys.exit(2)
-    # 允许粘 "name=value" 整段，只取 value
-    if "=" in cookie and cookie.split("=", 1)[0].strip().strip('"') == COOKIE_NAME:
-        cookie = cookie.split("=", 1)[1].strip().strip('"')
+    if ";" in cookie or " " in cookie:
+        log("PELLA_COOKIE 解析后仍含非法字符（分号/空格），请检查 Secret")
+        sys.exit(2)
 
     headless = os.environ.get("PELLA_HEADLESS", "0") == "1"
 
