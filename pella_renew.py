@@ -159,7 +159,7 @@ async def page_text(page, n=220):
 
 async def try_captcha(page, cap):
     """Turnstile / hCaptcha / reCAPTCHA 的框在跨域 iframe 里，能点就点一下。"""
-    if cap["clicks"] >= 3:
+    if cap["clicks"] >= 10:
         return
     for sel in (
         "iframe[src*='challenges.cloudflare.com']",
@@ -250,8 +250,10 @@ async def claim(ctx, item, reward):
             log("    打不开链接:", e)
             return False
 
+        # 每次 Go 假跳（302 回同一个短链首页）要再走一遍 first→captcha→show，
+        # 实测 HAR 里连点 3 次 Go 才真跳 pella，一轮假循环就烧掉 3 次点击，所以给到 30。
         tries = 0
-        while tries < 12 and "/renew/" not in page.url:
+        while tries < 30 and "/renew/" not in page.url:
             st = await wait_enabled(page, cap, 150)
             if not st:
                 log("    ✗ 门禁没走完（按钮一直没解锁），页面:", await page_text(page))
