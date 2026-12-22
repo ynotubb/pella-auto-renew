@@ -206,6 +206,37 @@ async def js_click_submit(page):
     )
 
 
+async def click_submit(page):
+    """先按人的点法：滚到按钮、鼠标移过去、随机偏移点一下。
+    按钮被广告层盖住（elementFromPoint 不是它）或坐标点没引起任何变化，再退回 JS click。"""
+    try:
+        info = await page.evaluate(
+            """() => {
+                const b = document.querySelector('#submit-button');
+                if (!b) return null;
+                b.scrollIntoView({block: 'center'});
+                const r = b.getBoundingClientRect();
+                const cx = r.x + r.width / 2, cy = r.y + r.height / 2;
+                const top = document.elementFromPoint(cx, cy);
+                return {x: r.x, y: r.y, w: r.width, h: r.height,
+                        covered: !(top === b || b.contains(top))};
+            }"""
+        )
+        if info and not info["covered"] and info["w"] > 4 and info["h"] > 4:
+            import random
+            x = info["x"] + info["w"] * random.uniform(0.25, 0.75)
+            y = info["y"] + info["h"] * random.uniform(0.25, 0.75)
+            await page.mouse.move(x, y, steps=random.randint(3, 8))
+            await asyncio.sleep(random.uniform(0.15, 0.4))
+            await page.mouse.click(x, y)
+            return
+    except Exception:
+        pass
+    await js_click_submit(page)
+
+
+
+
 async def wait_enabled(page, cap, timeout=150):
     end = time.time() + timeout
     while time.time() < end:
@@ -263,7 +294,7 @@ async def claim(ctx, item, reward):
             tries += 1
             log(f"    第 {tries} 次点击 [{st.get('text', '')}] (ref={ref})")
             try:
-                await js_click_submit(page)
+                await click_submit(page)
             except Exception as e:
                 log("    点击失败:", e)
                 await page.screenshot(path=f"fail_{reward}h.png")
