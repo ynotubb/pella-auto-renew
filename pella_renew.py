@@ -160,7 +160,9 @@ def get_detailed(sb, timeout=60):
     last = ""
     while time.time() < end:
         try:
-            out = sb.execute_async_script(FETCH_DETAILED_JS, SERVER_ID)
+            # 注意：SeleniumBase 的 execute_async_script(script, timeout=None) 第二个位置参数是
+            # 超时时间，不是脚本参数；脚本参数必须走原生 driver，否则 SERVER_ID 会被当 timeout。
+            out = sb.driver.execute_async_script(FETCH_DETAILED_JS, SERVER_ID)
         except Exception as e:
             out = "ERR:" + str(e)
         last = out
