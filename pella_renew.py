@@ -156,22 +156,32 @@ var id = arguments[0];
             // 这条能一锤定音：token 被拒 / 认但无会话 / 网络不通。
             var fapi = c.frontendApi || 'clerk.pella.app';
             var fstat = 'ERR';
+            var fdiag = 'status=ERR';
             try {
                 var fr = await fetch('https://' + fapi + '/v1/client', {credentials: 'include'});
                 var fb = await fr.text();
                 // 防泄漏：把长 token（session JWT 等）替换掉，只留结构
                 fb = fb.replace(/[A-Za-z0-9_-]{120,}/g, '<token>');
-                fstat = fr.status + ' ' + fb.slice(0, 200);
-            } catch (e) { fstat = 'ERR ' + e; }
+                fstat = fr.status + ' ' + fb.slice(0, 160);
+                fdiag = 'status=' + fr.status;
+                var fj = null;
+                try { fj = JSON.parse(fb); } catch (e2) {}
+                if (fj && fj.response) {
+                    var rc = fj.response;
+                    fdiag += ' client_id=' + (rc.id || '?')
+                            + ' sessions=' + ((rc.sessions || []).length);
+                }
+            } catch (e) { fstat = 'ERR ' + e; fdiag = 'status=ERR ' + e; }
             var diag = [
                 'loaded=' + (c.loaded ? 1 : 0),
                 'client=' + (c.client ? ((c.client.sessions || []).length) : 'null'),
                 'fapi=' + fapi,
-                'fapi_probe=' + fstat,
+                'probe=' + fdiag,
                 'now=' + Math.floor(Date.now() / 1000),
                 'user=' + (c.user ? 1 : 0)
             ].join(' ');
-            cb('ERR:no_session ' + diag + ' cookie=' + document.cookie.replace(/=[^;]*/g, ''));
+            cb('ERR:no_session ' + diag + ' body=' + fstat
+               + ' cookie=' + document.cookie.replace(/=[^;]*/g, ''));
             return;
         }
         var tok = await window.Clerk.session.getToken();
@@ -197,12 +207,14 @@ def _cookie_reason(msg):
     """把 /server/detailed 的失败原因翻译成人话，用于 TG 通知。"""
     if not msg:
         return "cookie 无效或已过期"
-    if "fapi_probe=401" in msg or "fapi_probe=403" in msg:
+    if "probe=status=401" in msg or "probe=status=403" in msg:
         return "Clerk FAPI 拒了这个 __client token（401/403），token 已失效，需要重新登录后导出最新 __client"
     if "no_clerk" in msg:
         return "页面里没加载到 Clerk 脚本，无法取会话"
+    if "sessions=0" in msg:
+        return "__client token 有效，但这个客户端上没有挂任何会话（会话被清掉/过期了），需要在 pella 上重新登录后再导出 __client"
     if "no_session" in msg:
-        return "Clerk 认了这个 __client，但上面没有有效会话（会话已过期），需要重新登录后导出最新 __client"
+        return "Clerk 不认这份 __client，需要重新登录后导出最新 __client"
     return "取不到 /server/detailed：" + msg[:80]
 
 
