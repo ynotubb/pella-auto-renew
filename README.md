@@ -3,6 +3,40 @@
 Pella.app 免费服务器自动续期：每天定时登录面板（邮箱密码，或回退用 cookie），
 把页面上的 cuty 短链广告门禁真走完，最后由 pella 续期页自己把时长加上。
 
+## 用法
+
+**1. 配登录凭据（二选一）**
+
+- **首选：邮箱密码。** 仓库 Settings → Secrets and variables → Actions 里加两条：
+  - `PELLA_EMAIL`：Pella 账号邮箱
+  - `PELLA_PASSWORD`：Pella 账号密码
+
+  脚本会自己打开 `https://www.pella.app/login`，用 Clerk 的登录表单登录
+  （邮箱框 `input[name=identifier]`、密码框 `input[name=password]`、
+  提交按钮 `.cl-formButtonPrimary`），登录成功再进续期流程。密码只用于登录，
+  不写进日志和通知。
+- **回退：cookie。** 不加邮箱密码，改加 `PELLA_COOKIE`，填登录状态下
+  DevTools → Application → Cookies 里 `__client` 的值（整段 Cookie 头也认，只取 `__client`）。
+  导出前必须确认 pella 是登录状态，登出后导出的 `__client` 指向的客户端上没有会话，续期必然失败。
+- 两者都没配：脚本直接退出并提示缺凭据，不会空跑。
+
+**2. 其余 Secret**
+
+`TG_BOT_TOKEN` + `TG_CHAT_ID`（续期结果通知）、`SERVER_ID`（不填则用默认那台）、
+`NODE_LINK`（可选，代理分享链接；不填就直连）。
+
+**3. 跑起来**
+
+- 定时：cron 一天三次（UTC 00:30 / 08:30 / 16:30，即北京 08:30 / 16:30 / 00:30），不用手动管。
+- 手动：Actions → Pella Auto Renew → Run workflow。**注意选对分支**：当前改动都在
+  `run1` 分支上，选 `main` 跑的是旧代码（会报 `could not convert string to float`）。
+
+**4. 看结果**
+
+日志从 `[0/4] 代理` 起是主流程，`登录方式:` 那行会告诉你这次用的是邮箱密码还是 cookie；
+续期结果看 TG 通知。失败时日志会给具体原因（登录没成功 / cookie 无会话 / 门禁没过等），
+不用猜。
+
 ## 真实流程（2026-12-18 抓包还原）
 
 1. 登录面板（邮箱密码首选，未配则注入 Clerk 会话 cookie）后打开服务器页；
