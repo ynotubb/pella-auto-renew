@@ -2,8 +2,8 @@ name: Pella Auto Renew
 
 on:
   schedule:
-    - cron: '30 7 * * *' # 每天 北京时间 06:30
-    - cron: '30 19 * * *' # 每天 北京时间 18:30（备用，同天补领）
+    # 每 2 小时一次：按钮冷却到点后会立刻刷上（冷却中那几次 ~1 分钟就退出）
+    - cron: '30 */2 * * *'
   workflow_dispatch: # 允许手动触发
 
 jobs:
