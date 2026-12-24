@@ -207,11 +207,13 @@ var id = arguments[0];
 """
 
 BTN_JS = r"""
-var b = document.querySelector('#submit-button');
-if (!b) return null;
-return {disabled: !!b.disabled || b.getAttribute('aria-disabled') === 'true',
-        ref: b.getAttribute('data-ref') || '',
-        text: (b.textContent || '').replace(/\s+/g, ' ').trim()};
+(function () {
+    var b = document.querySelector('#submit-button');
+    if (!b) return null;
+    return {disabled: !!b.disabled || b.getAttribute('aria-disabled') === 'true',
+            ref: b.getAttribute('data-ref') || '',
+            text: (b.textContent || '').replace(/\s+/g, ' ').trim()};
+})()
 """
 
 
@@ -318,20 +320,24 @@ def human_click(sb, selector):
 
 def click_by_text(sb, label):
     try:
+        # 值内联进脚本：UC 模式下 sb.execute_script 走 Playwright 的 page.evaluate，
+        # 裸 return / arguments 都不可靠，包成 IIFE 并把参数写死最稳。
         hit = sb.execute_script(
             """
-            var want = arguments[0], bs = document.querySelectorAll('button');
-            for (var i = 0; i < bs.length; i++) {
-                var b = bs[i];
-                if ((b.textContent || '').trim().toUpperCase() === want) {
-                    b.scrollIntoView({block: 'center'});
-                    b.click();
-                    return true;
+            (function () {
+                var want = %s, bs = document.querySelectorAll('button');
+                for (var i = 0; i < bs.length; i++) {
+                    var b = bs[i];
+                    if ((b.textContent || '').trim().toUpperCase() === want) {
+                        b.scrollIntoView({block: 'center'});
+                        b.click();
+                        return true;
+                    }
                 }
-            }
-            return false;
-            """,
-            label,
+                return false;
+            })()
+            """
+            % json.dumps(label),
         )
         return bool(hit)
     except Exception:
@@ -353,6 +359,38 @@ def click_restart(sb):
 
 # ---------------------------------------------------------------- 短链门禁
 
+INSECURE_JS = """
+(function () {
+    var els = document.querySelectorAll('button, a, input[type=button], input[type=submit], [role=button]');
+    for (var i = 0; i < els.length; i++) {
+        var t = (els[i].textContent || els[i].value || '').replace(/\\s+/g, ' ').trim().toLowerCase();
+        if (t.indexOf('send anyway') === 0) {
+            els[i].scrollIntoView({block: 'center'});
+            els[i].click();
+            return true;
+        }
+    }
+    return false;
+})()
+"""
+
+
+def dismiss_insecure(sb):
+    """广告链里有 HTTP 表单提交，Chrome 会弹「不安全」拦截页，必须点 Send anyway 才继续。
+
+    不处理的话页面上没有 #submit-button，门禁循环会一直空转到超时。
+    """
+    try:
+        hit = sb.execute_script(INSECURE_JS)
+    except Exception:
+        return False
+    if hit:
+        log("      检测到非安全表单拦截页，已点 Send anyway")
+        sb.sleep(1.5)
+        return True
+    return False
+
+
 def gate(sb, link, reward, deadline_s=420):
     """把一条 cuty 链接的三页门禁走完（Continue → Turnstile → 倒计时 → Go → /renew/）。"""
     log(f"  ▶ 刷 {reward}h: {link}")
@@ -365,15 +403,31 @@ def gate(sb, link, reward, deadline_s=420):
 
     clicks = 0
     captcha_clicks = 0
+    renav = 0          # 被广告跳走后重开门禁链接的次数
+    stuck_polls = 0    # 连续多少轮页面上没有提交按钮
     end = time.time() + deadline_s
     while time.time() < end:
         if "/renew/" in safe_url(sb):
             break
         close_extras(sb)
+        dismiss_insecure(sb)
         st = button_state(sb)
         if st is None:
-            sb.sleep(1.5)
+            # 正在导航 / 被广告跳到没有提交按钮的页面
+            stuck_polls += 1
+            if stuck_polls >= 4 and renav < 6:
+                stuck_polls = 0
+                renav += 1
+                log(f"      页面上没有提交按钮（疑似被广告跳走），重开门禁链接（第 {renav} 次）")
+                try:
+                    sb.uc_open_with_reconnect(link, 6)
+                    sb.sleep(3)
+                except Exception as e:
+                    log("      重开失败:", str(e)[:120])
+            else:
+                sb.sleep(1.5)
             continue
+        stuck_polls = 0
         if st["disabled"]:
             # 锁着：captcha 页用 UC 的 GUI 点验证码框（真实鼠标）
             if st["ref"] == "captcha" and captcha_clicks < 12:
@@ -411,7 +465,10 @@ def gate(sb, link, reward, deadline_s=420):
     if "/renew/" not in url:
         log("    ✗ 没走到 pella 续期页，停在:", url[:110])
         try:
-            txt = sb.execute_script("return (document.body.innerText||'').replace(/\\s+/g,' ').slice(0,200)")
+            txt = sb.execute_script(
+                "(function () { return (document.body.innerText||'')"
+                ".replace(/\\s+/g,' ').slice(0,200); })()"
+            )
         except Exception:
             txt = "(读不到页面文字)"
         log("    页面:", txt)
@@ -444,10 +501,11 @@ def mask_email(e):
 
 def _wait_sel(sb, selector, timeout=30):
     """等元素出现在 DOM 里，超时返回 False。"""
+    js = "(function () { return !!document.querySelector(%s); })()" % json.dumps(selector)
     end = time.time() + timeout
     while time.time() < end:
         try:
-            if sb.execute_script("return !!document.querySelector(arguments[0])", selector):
+            if sb.execute_script(js):
                 return True
         except Exception:
             pass
@@ -457,13 +515,12 @@ def _wait_sel(sb, selector, timeout=30):
 
 def _input_len(sb, selector):
     """读输入框已填字符数（读不到返回 -1）。"""
+    js = (
+        "(function () { var e = document.querySelector(%s);"
+        " return e ? e.value.length : -1; })()" % json.dumps(selector)
+    )
     try:
-        return int(
-            sb.execute_script(
-                "var e = document.querySelector(arguments[0]); return e ? e.value.length : -1;",
-                selector,
-            )
-        )
+        return int(sb.execute_script(js))
     except Exception:
         return -1
 
@@ -483,16 +540,16 @@ def _fill(sb, selector, text, label):
     except Exception as e:
         log(f"      sb.type 不可用（{str(e)[:60]}），退回 JS 填值")
         sb.execute_script(
-            "var el = document.querySelector(arguments[0]);"
+            "(function () {"
+            "var el = document.querySelector(%s);"
             "if (!el) return -1;"
             "var setter = Object.getOwnPropertyDescriptor("
             "window.HTMLInputElement.prototype, 'value').set;"
-            "setter.call(el, arguments[1]);"
+            "setter.call(el, %s);"
             "el.dispatchEvent(new Event('input', {bubbles: true}));"
             "el.dispatchEvent(new Event('change', {bubbles: true}));"
-            "return el.value.length;",
-            selector,
-            text,
+            "return el.value.length;"
+            "})()" % (json.dumps(selector), json.dumps(text)),
         )
     n = _input_len(sb, selector)
     if n != len(text):
@@ -557,9 +614,10 @@ def login_by_email(sb):
     err = ""
     try:
         err = sb.execute_script(
-            "var e = document.querySelector(arguments[0]);"
-            "return e ? (e.innerText || '').replace(/\\s+/g, ' ').trim().slice(0, 200) : '';",
-            ERROR_SEL,
+            "(function () {"
+            "var e = document.querySelector(%s);"
+            "return e ? (e.innerText || '').replace(/\\s+/g, ' ').trim().slice(0, 200) : '';"
+            "})()" % json.dumps(ERROR_SEL),
         )
     except Exception:
         pass
