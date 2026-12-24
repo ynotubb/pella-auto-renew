@@ -213,6 +213,8 @@ def _cookie_reason(msg):
         return "页面里没加载到 Clerk 脚本，无法取会话"
     if "sessions=0" in msg:
         return "__client token 有效，但这个客户端上没有挂任何会话（会话被清掉/过期了），需要在 pella 上重新登录后再导出 __client"
+    if "no_session" in msg and "sessions=" in msg:
+        return "客户端上挂着会话，但页面没绑上（多半缺 __session），需要连 __session 一起导出"
     if "no_session" in msg:
         return "Clerk 不认这份 __client，需要重新登录后导出最新 __client"
     return "取不到 /server/detailed：" + msg[:80]
@@ -239,7 +241,8 @@ def get_detailed(sb, timeout=60):
                 pass
         sb.sleep(2)
     LAST_DETAILED_ERR = last
-    log("      拿不到 /server/detailed:", str(last)[:120])
+    # 探针要打全：sessions 的数字被截断就没法定案，放宽到 240
+    log("      拿不到 /server/detailed:", str(last)[:240])
     return None
 
 
