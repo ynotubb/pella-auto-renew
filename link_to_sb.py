@@ -137,6 +137,26 @@ def parse_hysteria2(link):
     return out
 
 
+def summary(outbound):
+    """只打印能公开的字段（协议/地址/端口/传输/TLS），不碰凭据。"""
+    parts = [f"{outbound.get('type')} {outbound.get('server')}:{outbound.get('server_port')}"]
+    tls = outbound.get("tls") or {}
+    if tls.get("enabled"):
+        parts.append("tls")
+    if tls.get("reality"):
+        parts.append("reality")
+    tr = (outbound.get("transport") or {}).get("type")
+    if tr:
+        parts.append("transport=" + tr)
+    if outbound.get("server_ports"):
+        parts.append("mport=" + ",".join(outbound["server_ports"]))
+    if outbound.get("obfs"):
+        parts.append("obfs=" + str(outbound["obfs"].get("type")))
+    if outbound.get("flow"):
+        parts.append("flow=" + outbound["flow"])
+    return " ".join(parts)
+
+
 def main():
     if len(sys.argv) != 2:
         print("用法: python3 link_to_sb.py '<proxy_link>'", file=sys.stderr)
@@ -152,6 +172,9 @@ def main():
     else:
         print(f"不支持的链接协议: {scheme or '(空)'}（只认 vmess/vless/hysteria2/hy2）", file=sys.stderr)
         sys.exit(1)
+
+    # 只把能公开的字段打到 stderr（JSON 仍在 stdout），方便在 CI 日志里核对解析结果
+    print("[node] " + summary(outbound), file=sys.stderr)
 
     config = {
         "log": {"level": "info"},
