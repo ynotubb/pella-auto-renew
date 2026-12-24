@@ -207,13 +207,11 @@ var id = arguments[0];
 """
 
 BTN_JS = r"""
-(function () {
-    var b = document.querySelector('#submit-button');
-    if (!b) return null;
-    return {disabled: !!b.disabled || b.getAttribute('aria-disabled') === 'true',
-            ref: b.getAttribute('data-ref') || '',
-            text: (b.textContent || '').replace(/\s+/g, ' ').trim()};
-})()
+var b = document.querySelector('#submit-button');
+if (!b) return null;
+return {disabled: !!b.disabled || b.getAttribute('aria-disabled') === 'true',
+        ref: b.getAttribute('data-ref') || '',
+        text: (b.textContent || '').replace(/\s+/g, ' ').trim()};
 """
 
 
@@ -270,7 +268,7 @@ def refresh(sb, timeout=60):
 
 def button_state(sb):
     try:
-        return sb.execute_script(BTN_JS)
+        return sb.driver.execute_script(BTN_JS)
     except Exception:
         return None  # 正在导航 / 会话抖动
 
@@ -322,20 +320,18 @@ def click_by_text(sb, label):
     try:
         # 值内联进脚本：UC 模式下 sb.execute_script 走 Playwright 的 page.evaluate，
         # 裸 return / arguments 都不可靠，包成 IIFE 并把参数写死最稳。
-        hit = sb.execute_script(
+        hit = sb.driver.execute_script(
             """
-            (function () {
-                var want = %s, bs = document.querySelectorAll('button');
-                for (var i = 0; i < bs.length; i++) {
-                    var b = bs[i];
-                    if ((b.textContent || '').trim().toUpperCase() === want) {
-                        b.scrollIntoView({block: 'center'});
-                        b.click();
-                        return true;
-                    }
+            var want = %s, bs = document.querySelectorAll('button');
+            for (var i = 0; i < bs.length; i++) {
+                var b = bs[i];
+                if ((b.textContent || '').trim().toUpperCase() === want) {
+                    b.scrollIntoView({block: 'center'});
+                    b.click();
+                    return true;
                 }
-                return false;
-            })()
+            }
+            return false;
             """
             % json.dumps(label),
         )
@@ -360,18 +356,16 @@ def click_restart(sb):
 # ---------------------------------------------------------------- 短链门禁
 
 INSECURE_JS = """
-(function () {
-    var els = document.querySelectorAll('button, a, input[type=button], input[type=submit], [role=button]');
-    for (var i = 0; i < els.length; i++) {
-        var t = (els[i].textContent || els[i].value || '').replace(/\\s+/g, ' ').trim().toLowerCase();
-        if (t.indexOf('send anyway') === 0) {
-            els[i].scrollIntoView({block: 'center'});
-            els[i].click();
-            return true;
-        }
+var els = document.querySelectorAll('button, a, input[type=button], input[type=submit], [role=button]');
+for (var i = 0; i < els.length; i++) {
+    var t = (els[i].textContent || els[i].value || '').replace(/\\s+/g, ' ').trim().toLowerCase();
+    if (t.indexOf('send anyway') === 0) {
+        els[i].scrollIntoView({block: 'center'});
+        els[i].click();
+        return true;
     }
-    return false;
-})()
+}
+return false;
 """
 
 
@@ -381,7 +375,7 @@ def dismiss_insecure(sb):
     不处理的话页面上没有 #submit-button，门禁循环会一直空转到超时。
     """
     try:
-        hit = sb.execute_script(INSECURE_JS)
+        hit = sb.driver.execute_script(INSECURE_JS)
     except Exception:
         return False
     if hit:
@@ -418,7 +412,7 @@ def gate(sb, link, reward, deadline_s=420):
                 renav += 1
                 log(f"      页面上没有提交按钮（疑似被广告跳走），重开门禁链接（第 {renav} 次）")
                 try:
-                    sb.open(link)
+                    sb.driver.get(link)
                     sb.sleep(3)
                 except Exception as e:
                     log("      重开失败:", str(e)[:120])
@@ -463,9 +457,9 @@ def gate(sb, link, reward, deadline_s=420):
     if "/renew/" not in url:
         log("    ✗ 没走到 pella 续期页，停在:", url[:110])
         try:
-            txt = sb.execute_script(
-                "(function () { return (document.body.innerText||'')"
-                ".replace(/\\s+/g,' ').slice(0,200); })()"
+            txt = sb.driver.execute_script(
+                "return (document.body.innerText||'')"
+                ".replace(/\\s+/g,' ').slice(0,200);"
             )
         except Exception:
             txt = "(读不到页面文字)"
@@ -499,11 +493,11 @@ def mask_email(e):
 
 def _wait_sel(sb, selector, timeout=30):
     """等元素出现在 DOM 里，超时返回 False。"""
-    js = "(function () { return !!document.querySelector(%s); })()" % json.dumps(selector)
+    js = "return !!document.querySelector(%s);" % json.dumps(selector)
     end = time.time() + timeout
     while time.time() < end:
         try:
-            if sb.execute_script(js):
+            if sb.driver.execute_script(js):
                 return True
         except Exception:
             pass
@@ -514,11 +508,11 @@ def _wait_sel(sb, selector, timeout=30):
 def _input_len(sb, selector):
     """读输入框已填字符数（读不到返回 -1）。"""
     js = (
-        "(function () { var e = document.querySelector(%s);"
-        " return e ? e.value.length : -1; })()" % json.dumps(selector)
+        "var e = document.querySelector(%s);"
+        "return e ? e.value.length : -1;" % json.dumps(selector)
     )
     try:
-        return int(sb.execute_script(js))
+        return int(sb.driver.execute_script(js))
     except Exception:
         return -1
 
@@ -526,15 +520,14 @@ def _input_len(sb, selector):
 def open_url(sb, url, tries=3, wait_sel=None, wait_s=20):
     """打开页面并等关键元素出现。
 
-    uc_open_with_reconnect 在 UC 模式下偶发「打开了但不渲染」（实测 CI 上一轮能渲染、
-    下一轮 40 秒都等不到表单），改用标准 sb.open + 重试更稳。
+    用原生 sb.driver.get()：UC 模式下 sb.open() 会激活 CDP 模式 / 断开 chromedriver，
+    之后 sb.driver.execute_async_script 会打到已经死掉的驱动端口（实测报
+    HTTPConnectionPool ... Failed to establish a new connection）；而
+    uc_open_with_reconnect 的断连重连又偶发「打开了但不渲染」。原生 get 最稳。
     """
     for i in range(tries):
         try:
-            if i == 0:
-                sb.open(url)
-            else:
-                sb.refresh_page()
+            sb.driver.get(url)
         except Exception as e:
             log(f"      打开失败（第 {i + 1} 次）:", str(e)[:120])
             sb.sleep(2)
@@ -560,8 +553,7 @@ def _fill(sb, selector, text, label):
         sb.type(selector, text)
     except Exception as e:
         log(f"      sb.type 不可用（{str(e)[:60]}），退回 JS 填值")
-        sb.execute_script(
-            "(function () {"
+        sb.driver.execute_script(
             "var el = document.querySelector(%s);"
             "if (!el) return -1;"
             "var setter = Object.getOwnPropertyDescriptor("
@@ -569,8 +561,7 @@ def _fill(sb, selector, text, label):
             "setter.call(el, %s);"
             "el.dispatchEvent(new Event('input', {bubbles: true}));"
             "el.dispatchEvent(new Event('change', {bubbles: true}));"
-            "return el.value.length;"
-            "})()" % (json.dumps(selector), json.dumps(text)),
+            "return el.value.length;" % (json.dumps(selector), json.dumps(text)),
         )
     n = _input_len(sb, selector)
     if n != len(text):
@@ -628,11 +619,10 @@ def login_by_email(sb):
 
     err = ""
     try:
-        err = sb.execute_script(
-            "(function () {"
+        err = sb.driver.execute_script(
             "var e = document.querySelector(%s);"
             "return e ? (e.innerText || '').replace(/\\s+/g, ' ').trim().slice(0, 200) : '';"
-            "})()" % json.dumps(ERROR_SEL),
+            % json.dumps(ERROR_SEL),
         )
     except Exception:
         pass
@@ -680,7 +670,7 @@ def main():
             else:
                 # 登录：先到 pella 域，再塞 __client（只这一个）。
                 # 属性照真实浏览器：__client 本身就是 httpOnly，照原样写才不破坏 Clerk 的会话恢复。
-                sb.open("https://www.pella.app/")
+                sb.driver.get("https://www.pella.app/")
                 spec = {
                     "name": COOKIE_NAME,
                     "value": client_cookie,
@@ -694,7 +684,7 @@ def main():
                 if not r.get("success", True):
                     log("      cookie 写入失败:", r)
             log("[1/4] 打开服务器页", SERVER_URL)
-            sb.open(SERVER_URL)
+            sb.driver.get(SERVER_URL)
             st = get_detailed(sb, 60)
             if not st:
                 reason = _cookie_reason(LAST_DETAILED_ERR)
@@ -757,7 +747,7 @@ def main():
                     claimed += 1
 
             log("[3/4] 回读到期时间确认")
-            sb.open(SERVER_URL)
+            sb.driver.get(SERVER_URL)
             st2 = get_detailed(sb, 60) or {}
             expiry1 = st2.get("expiry", "")
             log(f"      到期(UTC): {expiry0} -> {expiry1} | {human_left(expiry1)}")
