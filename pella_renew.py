@@ -485,6 +485,8 @@ async def main():
         cuty_links = [l for l in links if is_cuty(l.get("link"))]
         skipped = [l for l in links if not is_cuty(l.get("link"))]
         log(f"      状态: {st.get('status')} | 到期(UTC): {expiry0} | {human_left(expiry0)}")
+        log(f"      detailed 字段: {','.join(sorted(st.keys()))}")
+        log(f"      last_renew_update: {st.get('last_renew_update')}")
         log(f"      可领链接 {len(links)} 条（只刷 cuty，{len(cuty_links)} 条）:")
         for l in cuty_links:
             log(f"        {l.get('reward')}h  {l.get('link')}")
@@ -515,8 +517,9 @@ async def main():
             log("[2/4] 续期按钮还在冷却，今天先不刷")
             tg_send(
                 "🇫🇷 Pella 续期通知\n"
-                "🕒 续期按钮还在冷却（没到可领时间），今天不刷\n"
+                "🕒 续期按钮还在冷却（没到可领时间），这轮不刷\n"
                 f"⏱ 到期(UTC)：{expiry0}（{human_left(expiry0)}）\n"
+                f"🔁 上次续期：{st.get('last_renew_update')}\n"
                 f"🖥️ 服务器状态：{st.get('status')}"
             )
             await browser.close()
