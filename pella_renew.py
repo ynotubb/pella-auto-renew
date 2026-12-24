@@ -402,6 +402,19 @@ async def cooling(page, links):
         return False
 
 
+def cooldown_left(st):
+    """续期按钮 24h 冷却，从 last_renew_update 起算。
+    别看页面锚点灰不灰——服务器过期/停机时锚点也是灰的，那个不准。"""
+    lru = (st or {}).get("last_renew_update")
+    if not lru:
+        return 0
+    try:
+        end = parse_expiry(lru) + dt.timedelta(hours=24)
+    except Exception:
+        return 0
+    return max(0.0, (end - dt.datetime.now(UTC)).total_seconds())
+
+
 def pick_cookie(raw):
     """Secret 里可能只填值，也可能粘了整段 Cookie 头（a=1; b=2）。
     整段时只挑会话那个（COOKIE_NAME，退而求其次 __session），其它 cookie 一律不设——
@@ -512,18 +525,21 @@ async def main():
                 expiry0 = st.get("expiry", expiry0)
                 log(f"      起来后: {st.get('status')} | 到期(UTC): {expiry0} | {human_left(expiry0)}")
 
-        # 按钮冷却中就别刷了，白点一轮
-        if await cooling(page, cuty_links):
-            log("[2/4] 续期按钮还在冷却，今天先不刷")
+        # 冷却：从 last_renew_update 起算 24 小时。锚点变灰不能当冷却——服务器过期时它也灰。
+        left = cooldown_left(st)
+        if left > 0:
+            log(f"[2/4] 还在冷却，还有 {fmt_duration(left)}（上次续期 {st.get('last_renew_update')}）")
             tg_send(
                 "🇫🇷 Pella 续期通知\n"
-                "🕒 续期按钮还在冷却（没到可领时间），这轮不刷\n"
+                "🕒 还在冷却（上次续期起 24 小时），这轮不刷\n"
                 f"⏱ 到期(UTC)：{expiry0}（{human_left(expiry0)}）\n"
-                f"🔁 上次续期：{st.get('last_renew_update')}\n"
+                f"🔁 上次续期：{st.get('last_renew_update')}（还剩 {fmt_duration(left)} 解冻）\n"
                 f"🖥️ 服务器状态：{st.get('status')}"
             )
             await browser.close()
             return
+        if await cooling(page, cuty_links):
+            log("      锚点是灰的，但按 last_renew_update 算冷却已过，照样刷")
 
         log("[2/4] 开始刷 cuty 门禁")
         claimed = 0
