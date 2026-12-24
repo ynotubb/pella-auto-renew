@@ -1,12 +1,12 @@
 # pella-auto-renew
 
-Pella.app 免费服务器自动续期：每天定时用 cookie 登录面板，把页面上的
-cuty 短链广告门禁真走完，最后由 pella 续期页自己把时长加上。
+Pella.app 免费服务器自动续期：每天定时登录面板（邮箱密码，或回退用 cookie），
+把页面上的 cuty 短链广告门禁真走完，最后由 pella 续期页自己把时长加上。
 
 ## 真实流程（2026-12-18 抓包还原）
 
-1. 注入 Clerk 会话 cookie 打开服务器页；页面自己会请求
-   `GET api.pella.app/server/detailed?id=<id>`，从这个 JSON 取
+1. 登录面板（邮箱密码首选，未配则注入 Clerk 会话 cookie）后打开服务器页；
+   页面自己会请求 `GET api.pella.app/server/detailed?id=<id>`，从这个 JSON 取
    `expiry`（UTC 的 `HH:MM:SS DD/MM/YYYY`）和 `renew_links`。
    ⚠️ 页面上那句 `Your server is expiring in -45 Hours ...` 是前端自己算错的，不能用它判时间。
 2. 只刷 `cuty.io` 那条链接（`srnky.com` 的 32 小时那条不自动做）。门禁少一步都不给时长：
