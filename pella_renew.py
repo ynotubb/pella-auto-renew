@@ -142,8 +142,26 @@ var cb = arguments[arguments.length - 1];
 var id = arguments[0];
 (async function () {
     try {
+        // 等 Clerk 初始化 + 从客户端 token 恢复会话（最多 15s）
+        var deadline = Date.now() + 15000;
+        while (Date.now() < deadline) {
+            if (window.Clerk && window.Clerk.loaded && window.Clerk.session) break;
+            await new Promise(function (r) { setTimeout(r, 500); });
+        }
         if (!window.Clerk) { cb('ERR:no_clerk cookie=' + document.cookie.replace(/=[^;]*/g, '')); return; }
-        if (!window.Clerk.session) { cb('ERR:no_session cookie=' + document.cookie.replace(/=[^;]*/g, '')); return; }
+        if (!window.Clerk.session) {
+            var c = window.Clerk;
+            var diag = [
+                'loaded=' + (c.loaded ? 1 : 0),
+                'client=' + (c.client ? ((c.client.sessions || []).length) : 'null'),
+                'fapi=' + (c.frontendApi || '?'),
+                'uat=' + ((document.cookie.match(/(?:^|;\\s*)__client_uat=(\\d+)/) || [])[1] || 'none'),
+                'now=' + Math.floor(Date.now() / 1000),
+                'user=' + (c.user ? 1 : 0)
+            ].join(' ');
+            cb('ERR:no_session ' + diag + ' cookie=' + document.cookie.replace(/=[^;]*/g, ''));
+            return;
+        }
         var tok = await window.Clerk.session.getToken();
         var r = await fetch('https://api.pella.app/server/detailed?id=' + encodeURIComponent(id), {
             headers: {'Authorization': 'Bearer ' + tok},
