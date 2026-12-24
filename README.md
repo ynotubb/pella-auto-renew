@@ -44,6 +44,18 @@ cuty 短链广告门禁真走完，最后由 pella 续期页自己把时长加�
 判定标准：导出前先确认 pella 页面是**登录状态**。`__client` 里带的客户端 token 是登录态的载体，
 登出后再导出，脚本拿它去问 Clerk 会被判定为无会话，续期必然失败。
 
+**自检方法**：在已登录的 pella 页面控制台里跑这一句，看客户端上挂了几个会话：
+
+```js
+fetch('https://clerk.pella.app/v1/client', {credentials:'include'})
+  .then(r => r.json())
+  .then(d => console.log('client_id=' + d.response.id,
+                         'sessions=' + d.response.sessions.length));
+```
+
+`sessions` 必须 **大于 0** 才算登录态。脚本日志里的 `client_id` 就是注入的 `__client`
+指向的客户端——两个 `client_id` 对不上，说明粘的不是当前浏览器正在用的那个 `__client`。
+
 | Secret | 说明 |
 |---|---|
 | `PELLA_COOKIE` | 登录状态下 DevTools → Application → Cookies 里 **`__client`** 的值（脚本只认这一个；粘整段 Cookie 头时只取 `__client`） |
