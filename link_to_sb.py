@@ -99,12 +99,18 @@ def parse_vless(link):
 
 
 def parse_hysteria2(link):
-    """hy2 链接：先按最后一个 @ 切（密码可能含未转义的 @），再解密码。"""
+    """hy2 链接：先按最后一个 @ 切（密码可能含未转义的 @），再解密码。
+
+    注意先剥掉 # 片段（备注）：手工切 ? 取查询串时 parse_qs 不会去掉 # 后面的内容，
+    会把备注一起塞进 mport 之类的参数里，sing-box 会报 bad port range。
+    """
     body = link.split("://", 1)[1]
     body = body.rstrip("/")
+    body = body.split("#", 1)[0]          # 去掉备注片段
     auth, _, hostpart = body.rpartition("@")
     password = urllib.parse.unquote(auth)
     hp, _, query = hostpart.partition("?")
+    hp = hp.rstrip("/")          # 链接常写成 host:port/?query，尾部斜杠会让端口解析失败回退成 443
     q = urllib.parse.parse_qs(query)
     if hp.startswith("["):  # IPv6
         host, _, rest = hp[1:].partition("]")
@@ -127,7 +133,22 @@ def parse_hysteria2(link):
         },
     }
     if q.get("mport"):
-        out["server_ports"] = [seg.replace("-", ":") for seg in q["mport"][0].split(",") if seg]
+        # sing-box 的 server_ports 只认「端口段」a:b（单端口要写成 n:n，直接写数字会报
+        # bad port range），所以把每段统一规范成 a:b。
+        ports = []
+        for seg in q["mport"][0].split(","):
+            seg = seg.strip()
+            if not seg:
+                continue
+            if ":" in seg:
+                ports.append(seg)
+            elif "-" in seg:
+                a, _, b = seg.partition("-")
+                ports.append(f"{a}:{b}")
+            else:
+                ports.append(f"{seg}:{seg}")
+        if ports:
+            out["server_ports"] = ports
     if q.get("obfs"):
         obfs = q["obfs"][0]
         if obfs == "salamander":
