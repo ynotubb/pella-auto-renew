@@ -37,14 +37,20 @@ cuty 短链广告门禁真走完，最后由 pella 续期页自己把时长加�
 
 ## Secrets（仓库 Settings -> Secrets and variables -> Actions）
 
-⚠️ 脚本**只认 `__client` 这一个 cookie**，其余（`__client_uat`、`__session` 等）不用填。
-`PELLA_COOKIE` 直接填 `__client` 的值即可；如果整段粘了 Cookie 请求头（`a=1; b=2` 那种），
-脚本会只挑出 `__client`，其余忽略。
+**首选邮箱密码登录**，不用导出 cookie：填了 `PELLA_EMAIL` + `PELLA_PASSWORD`，
+脚本会自己在 `https://www.pella.app/login` 上用 Clerk 的登录表单登录（邮箱框
+`input[name=identifier]`、密码框 `input[name=password]`、提交按钮
+`.cl-formButtonPrimary`），登录成功再进续期流程。
+
+没填邮箱密码时，回退到 cookie：脚本**只认 `__client` 这一个 cookie**，其余
+（`__client_uat`、`__session` 等）不用填。`PELLA_COOKIE` 直接填 `__client` 的值即可；
+如果整段粘了 Cookie 请求头（`a=1; b=2` 那种），脚本会只挑出 `__client`，其余忽略。
 
 判定标准：导出前先确认 pella 页面是**登录状态**。`__client` 里带的客户端 token 是登录态的载体，
 登出后再导出，脚本拿它去问 Clerk 会被判定为无会话，续期必然失败。
 
-**自检方法**：在已登录的 pella 页面控制台里跑这一句，看客户端上挂了几个会话：
+**自检方法**（只针对 cookie 方式）：在已登录的 pella 页面控制台里跑这一句，
+看客户端上挂了几个会话：
 
 ```js
 fetch('https://clerk.pella.app/v1/client', {credentials:'include'})
@@ -62,7 +68,9 @@ fetch('https://clerk.pella.app/v1/client', {credentials:'include'})
 
 | Secret | 说明 |
 |---|---|
-| `PELLA_COOKIE` | 登录状态下 DevTools → Application → Cookies 里 **`__client`** 的值（脚本只认这一个；粘整段 Cookie 头时只取 `__client`） |
+| `PELLA_EMAIL` | Pella 账号邮箱（**首选登录方式**，和 `PELLA_PASSWORD` 一起填） |
+| `PELLA_PASSWORD` | Pella 账号密码（只用于登录，不写进日志/通知） |
+| `PELLA_COOKIE` | 可选，回退用。登录状态下 DevTools → Application → Cookies 里 **`__client`** 的值（脚本只认这一个；粘整段 Cookie 头时只取 `__client`） |
 | `TG_BOT_TOKEN` | Telegram 机器人 token（通知用） |
 | `TG_CHAT_ID` | Telegram 通知目标 chat id |
 | `SERVER_ID` | pella 服务器 id（服务器页 URL `/server/<id>` 里那串）；不填则用默认那台 |

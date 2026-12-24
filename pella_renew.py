@@ -35,6 +35,15 @@ API_DETAILED = "https://api.pella.app/server/detailed?id=" + SERVER_ID
 TG_BOT_TOKEN = os.environ.get("TG_BOT_TOKEN", "")
 TG_CHAT_ID = os.environ.get("TG_CHAT_ID", "")
 PROXY_URL = (os.environ.get("PROXY_URL") or os.environ.get("PROXY") or "").strip()
+# 邮箱密码登录（首选）：填了就用它登录，不用导出 cookie
+PELLA_EMAIL = os.environ.get("PELLA_EMAIL", "").strip()
+PELLA_PASSWORD = os.environ.get("PELLA_PASSWORD", "")
+
+LOGIN_URL = "https://www.pella.app/login"
+EMAIL_SEL = "input[name=identifier]"
+PWD_SEL = "input[name=password]"
+PRIMARY_SEL = ".cl-formButtonPrimary"          # Clerk Hosted UI 的提交按钮（Continue）
+ERROR_SEL = '[data-testid="form-feedback-error"]'
 
 TIME_FMT = "%H:%M:%S %d/%m/%Y"
 UTC = dt.timezone.utc
@@ -421,24 +430,160 @@ def gate(sb, link, reward, deadline_s=420):
     return True
 
 
+def mask_email(e):
+    """日志里只露邮箱前缀和域名，不露完整邮箱。"""
+    if not e or "@" not in e:
+        return "(非邮箱格式)"
+    a, b = e.split("@", 1)
+    head = a[:2] if len(a) > 2 else a[:1]
+    return f"{head}***@{b}"
+
+
+def _wait_sel(sb, selector, timeout=30):
+    """等元素出现在 DOM 里，超时返回 False。"""
+    end = time.time() + timeout
+    while time.time() < end:
+        try:
+            if sb.execute_script("return !!document.querySelector(arguments[0])", selector):
+                return True
+        except Exception:
+            pass
+        sb.sleep(1)
+    return False
+
+
+def _input_len(sb, selector):
+    """读输入框已填字符数（读不到返回 -1）。"""
+    try:
+        return int(
+            sb.execute_script(
+                "var e = document.querySelector(arguments[0]); return e ? e.value.length : -1;",
+                selector,
+            )
+        )
+    except Exception:
+        return -1
+
+
+def _fill(sb, selector, text, label):
+    """清空后填入，并核对字符数。
+
+    Clerk 是 React 受控输入：优先用真实按键（sb.type）；元素不可见/不可点时
+    退回 JS 设值 + 派发 input/change 事件（React 认原生 input 事件）。
+    """
+    try:
+        sb.clear(selector)
+    except Exception:
+        pass
+    try:
+        sb.type(selector, text)
+    except Exception as e:
+        log(f"      sb.type 不可用（{str(e)[:60]}），退回 JS 填值")
+        sb.execute_script(
+            "var el = document.querySelector(arguments[0]);"
+            "if (!el) return -1;"
+            "var setter = Object.getOwnPropertyDescriptor("
+            "window.HTMLInputElement.prototype, 'value').set;"
+            "setter.call(el, arguments[1]);"
+            "el.dispatchEvent(new Event('input', {bubbles: true}));"
+            "el.dispatchEvent(new Event('change', {bubbles: true}));"
+            "return el.value.length;",
+            selector,
+            text,
+        )
+    n = _input_len(sb, selector)
+    if n != len(text):
+        log(f"      {label}未完整填入（填入 {n}，期望 {len(text)}）")
+        return False
+    log(f"      {label}已填（{len(text)} 字符）")
+    return True
+
+
+def _click_primary(sb):
+    try:
+        sb.click(PRIMARY_SEL)
+        return True
+    except Exception as e:
+        log("      点提交按钮失败:", str(e)[:120])
+        return False
+
+
+def login_by_email(sb):
+    """邮箱+密码登录 pella（Clerk Hosted UI）。成功返回 True。
+
+    表单实测（2026-12-24）：/login 上有 input[name=identifier]（邮箱）和
+    input[name=password]（密码），提交按钮是 .cl-formButtonPrimary。
+    报错文案在 [data-testid="form-feedback-error"]。
+    """
+    log("[1/4] 邮箱密码登录", LOGIN_URL)
+    try:
+        sb.uc_open_with_reconnect(LOGIN_URL, 6)
+    except Exception as e:
+        log("      打不开登录页:", str(e)[:120])
+        return False
+
+    if not _wait_sel(sb, EMAIL_SEL, 40):
+        log("      登录页 40 秒内没出现邮箱框（页面结构可能变了）")
+        return False
+    if not _fill(sb, EMAIL_SEL, PELLA_EMAIL, "邮箱"):
+        return False
+    log("      邮箱:", mask_email(PELLA_EMAIL))
+
+    # 有的形态是两步式：先点一次 Continue 才出密码框。
+    # 先等一会儿，确认不是「页面还没渲染完」就误点 Continue
+    if not _wait_sel(sb, PWD_SEL, 15):
+        if not _click_primary(sb):
+            return False
+        sb.sleep(2)
+        if not _wait_sel(sb, PWD_SEL, 30):
+            log("      点 Continue 后 30 秒没出现密码框")
+            return False
+    if not _fill(sb, PWD_SEL, PELLA_PASSWORD, "password"):
+        return False
+
+    if not _click_primary(sb):
+        return False
+    log("      已提交，等跳转...")
+    end = time.time() + 45
+    while time.time() < end:
+        if "/login" not in (safe_url(sb) or ""):
+            log("      登录成功，当前 URL:", safe_url(sb))
+            return True
+        sb.sleep(1.5)
+
+    err = ""
+    try:
+        err = sb.execute_script(
+            "var e = document.querySelector(arguments[0]);"
+            "return e ? (e.innerText || '').replace(/\\s+/g, ' ').trim().slice(0, 200) : '';",
+            ERROR_SEL,
+        )
+    except Exception:
+        pass
+    log("      登录后仍停在登录页，当前 URL:", safe_url(sb))
+    if err:
+        log("      登录页报错:", err)
+    try:
+        sb.save_screenshot("login_fail.png")
+    except Exception:
+        pass
+    return False
+
+
 # ---------------------------------------------------------------- 主流程
 
 def main():
     global LAST_DETAILED_ERR
     LAST_DETAILED_ERR = ""
+    use_email = bool(PELLA_EMAIL and PELLA_PASSWORD)
     jar = parse_cookies(os.environ.get("PELLA_COOKIE"))
-    if not jar:
-        log("缺少 PELLA_COOKIE")
-        sys.exit(2)
-    # 只认 __client 这一个：Clerk 靠它（客户端 token）恢复会话，其余 cookie 不用塞
     client_cookie = "".join(v for _k, v in jar.items() if _k == COOKIE_NAME)
-    if not client_cookie:
-        log("PELLA_COOKIE 里没有 __client，脚本只认这一个，无法登录")
+    if not use_email and not client_cookie:
+        log("缺少登录凭据：需要 PELLA_EMAIL + PELLA_PASSWORD，或 PELLA_COOKIE 里的 __client")
         sys.exit(2)
 
     log("[0/4] 代理:", PROXY_URL or "(直连)")
-    # 只打名字和长度，不打值
-    log("      cookie:", f"{COOKIE_NAME}({len(client_cookie)})")
+    log("      登录方式:", "邮箱密码" if use_email else f"cookie {COOKIE_NAME}({len(client_cookie)})")
     chromium_args = (
         "--disable-blink-features=AutomationControlled,"
         "--no-sandbox,--disable-dev-shm-usage,--disable-gpu,--window-size=1366,900"
@@ -449,21 +594,29 @@ def main():
 
     with SB(**sb_kwargs) as sb:
         try:
-            # 登录：先到 pella 域，再塞 __client（只这一个）。
-            # 属性照真实浏览器：__client 本身就是 httpOnly，照原样写才不破坏 Clerk 的会话恢复。
-            sb.uc_open_with_reconnect("https://www.pella.app/", 3)
-            spec = {
-                "name": COOKIE_NAME,
-                "value": client_cookie,
-                "domain": ".pella.app",
-                "path": "/",
-                "secure": True,
-                "httpOnly": True,
-                "sameSite": "Lax",
-            }
-            r = sb.driver.execute_cdp_cmd("Network.setCookie", spec)
-            if not r.get("success", True):
-                log("      cookie 写入失败:", r)
+            if use_email:
+                if not login_by_email(sb):
+                    tg_send(
+                        "🇫🇷 Pella 续期通知\n❌ 续期失败：邮箱密码登录没成功"
+                        "（账号密码不对，或登录页结构变了），请检查 PELLA_EMAIL / PELLA_PASSWORD。"
+                    )
+                    return
+            else:
+                # 登录：先到 pella 域，再塞 __client（只这一个）。
+                # 属性照真实浏览器：__client 本身就是 httpOnly，照原样写才不破坏 Clerk 的会话恢复。
+                sb.uc_open_with_reconnect("https://www.pella.app/", 3)
+                spec = {
+                    "name": COOKIE_NAME,
+                    "value": client_cookie,
+                    "domain": ".pella.app",
+                    "path": "/",
+                    "secure": True,
+                    "httpOnly": True,
+                    "sameSite": "Lax",
+                }
+                r = sb.driver.execute_cdp_cmd("Network.setCookie", spec)
+                if not r.get("success", True):
+                    log("      cookie 写入失败:", r)
             log("[1/4] 打开服务器页", SERVER_URL)
             sb.uc_open_with_reconnect(SERVER_URL, 3)
             st = get_detailed(sb, 60)

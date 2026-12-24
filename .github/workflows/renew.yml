@@ -5,8 +5,6 @@ on:
     # 一天三次（UTC 00:30 / 08:30 / 16:30，北京 08:30 / 16:30 / 00:30）。
     # 续期按钮有 24h 冷却，解冻后最近的那一次就会刷上；冷却中的 run 一分钟内退出。
     - cron: '30 0,8,16 * * *'
-  push:
-    branches: [run1]   # 临时：只为这次验证触发
   workflow_dispatch: # 允许手动触发
 
 jobs:
@@ -62,6 +60,8 @@ jobs:
 
       - name: 🚀 运行续期脚本
         env:
+          PELLA_EMAIL: ${{ secrets.PELLA_EMAIL }}
+          PELLA_PASSWORD: ${{ secrets.PELLA_PASSWORD }}
           PELLA_COOKIE: ${{ secrets.PELLA_COOKIE }}
           TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
           TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
