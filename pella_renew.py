@@ -38,6 +38,7 @@ PROXY_URL = (os.environ.get("PROXY_URL") or os.environ.get("PROXY") or "").strip
 
 TIME_FMT = "%H:%M:%S %d/%m/%Y"
 UTC = dt.timezone.utc
+LAST_DETAILED_ERR = ""
 
 
 def log(*a):
@@ -181,8 +182,23 @@ return {disabled: !!b.disabled || b.getAttribute('aria-disabled') === 'true',
 """
 
 
+def _cookie_reason(msg):
+    """把 /server/detailed 的失败原因翻译成人话，用于 TG 通知。"""
+    if not msg:
+        return "cookie 无效或已过期"
+    if "uat=0" in msg:
+        return "cookie 是登出态（__client_uat=0，没有有效会话），需要重新登录后导出最新 cookie"
+    if "no_clerk" in msg:
+        return "页面里没加载到 Clerk 脚本，无法取会话"
+    if "no_session" in msg:
+        return "Clerk 不认这份 cookie（会话已失效或已过期），需要重新登录后导出最新 cookie"
+    return "取不到 /server/detailed：" + msg[:80]
+
+
 def get_detailed(sb, timeout=60):
-    """用页面里的 Clerk token 直接调 /server/detailed。"""
+    """用页面里的 Clerk token 直接调 /server/detailed。
+    失败时把最后一次的错误存到 LAST_DETAILED_ERR，供 TG 通知解释原因。"""
+    global LAST_DETAILED_ERR
     end = time.time() + timeout
     last = ""
     while time.time() < end:
@@ -199,6 +215,7 @@ def get_detailed(sb, timeout=60):
             except Exception:
                 pass
         sb.sleep(2)
+    LAST_DETAILED_ERR = last
     log("      拿不到 /server/detailed:", str(last)[:120])
     return None
 
@@ -381,6 +398,8 @@ def gate(sb, link, reward, deadline_s=420):
 # ---------------------------------------------------------------- 主流程
 
 def main():
+    global LAST_DETAILED_ERR
+    LAST_DETAILED_ERR = ""
     cookies = parse_cookies(os.environ.get("PELLA_COOKIE"))
     if not cookies:
         log("缺少 PELLA_COOKIE")
@@ -405,8 +424,8 @@ def main():
             # 登录：先到 pella 域，再用 CDP 塞 cookie（整组，一个个塞）
             sb.uc_open_with_reconnect("https://www.pella.app/", 3)
             for k, v in cookies.items():
-                # 只有 __session（JWT）是 httpOnly。__client / __client_uat 必须 JS 可读，
-                # 否则 Clerk 前端拿不到会话，window.Clerk.session 一直是 null。
+                # 真实浏览器里 __session（JWT）是 httpOnly，其余可读；照原样塞进浏览器
+                # 才是 Clerk 认的那套。httpOnly 只按 __session 前缀判定。
                 spec = {
                     "name": k,
                     "value": v,
@@ -423,12 +442,13 @@ def main():
             sb.uc_open_with_reconnect(SERVER_URL, 3)
             st = get_detailed(sb, 60)
             if not st:
-                log("✗ 没拿到 /server/detailed —— cookie 多半失效了，当前 URL:", sb.get_current_url())
+                reason = _cookie_reason(LAST_DETAILED_ERR)
+                log("✗ 没拿到 /server/detailed ——", reason, "| 当前 URL:", sb.get_current_url())
                 try:
                     sb.save_screenshot("login_fail.png")
                 except Exception:
                     pass
-                tg_send("🇫🇷 Pella 续期通知\n❌ 续期失败：cookie 已失效（服务器页打不开），请重新导出 PELLA_COOKIE。")
+                tg_send("🇫🇷 Pella 续期通知\n❌ 续期失败：" + reason + "。")
                 return
 
             expiry0 = st.get("expiry", "")

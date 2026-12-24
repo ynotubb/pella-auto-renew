@@ -37,11 +37,17 @@ cuty 短链广告门禁真走完，最后由 pella 续期页自己把时长加�
 
 ## Secrets（仓库 Settings -> Secrets and variables -> Actions）
 
-⚠️ `PELLA_COOKIE` 填单条 cookie 的**值**即可；如果直接粘了整段 Cookie 请求头（`a=1; b=2` 那种），脚本只挑 `__client`。
+⚠️ 必须用**登录状态**下导出的 cookie。`PELLA_COOKIE` 只填单条 cookie 的值即可；
+也可以直接粘整段 Cookie 请求头（`a=1; b=2` 那种），脚本会把整组都写进浏览器
+（只丢弃 `__cf_bm` 这类绑出口 IP 的）。
+
+判定标准：`__client_uat` 是 **0** 就代表当前是登出态，Clerk 不会认这份 cookie，
+续期必然失败。所以导出前先确认 pella 页面是登录好的，带上 `__client` + `__client_uat`（非 0）
+（有 `__session` 也一并带上，脚本按真实浏览器属性写：只有 `__session` 是 httpOnly）。
 
 | Secret | 说明 |
 |---|---|
-| `PELLA_COOKIE` | 登录 pella 后 DevTools → Application → Cookies 里那个 Clerk 会话 cookie 的值 |
+| `PELLA_COOKIE` | 登录状态下 DevTools → Application → Cookies 里 Clerk 的 cookie 值。可以只填 `__client`，也可以粘整段 Cookie 头（带 `__client_uat` 时必须非 0，否则视为登出态） |
 | `TG_BOT_TOKEN` | Telegram 机器人 token（通知用） |
 | `TG_CHAT_ID` | Telegram 通知目标 chat id |
 | `SERVER_ID` | pella 服务器 id（服务器页 URL `/server/<id>` 里那串）；不填则用默认那台 |
