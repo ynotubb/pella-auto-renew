@@ -152,11 +152,22 @@ var id = arguments[0];
         if (!window.Clerk) { cb('ERR:no_clerk cookie=' + document.cookie.replace(/=[^;]*/g, '')); return; }
         if (!window.Clerk.session) {
             var c = window.Clerk;
+            // 直接问 Clerk FAPI：这个 __client token 到底认不认、上面挂着几个会话。
+            // 这条能一锤定音：token 被拒 / 认但无会话 / 网络不通。
+            var fapi = c.frontendApi || 'clerk.pella.app';
+            var fstat = 'ERR';
+            try {
+                var fr = await fetch('https://' + fapi + '/v1/client', {credentials: 'include'});
+                var fb = await fr.text();
+                // 防泄漏：把长 token（session JWT 等）替换掉，只留结构
+                fb = fb.replace(/[A-Za-z0-9_-]{120,}/g, '<token>');
+                fstat = fr.status + ' ' + fb.slice(0, 200);
+            } catch (e) { fstat = 'ERR ' + e; }
             var diag = [
                 'loaded=' + (c.loaded ? 1 : 0),
                 'client=' + (c.client ? ((c.client.sessions || []).length) : 'null'),
-                'fapi=' + (c.frontendApi || '?'),
-                'uat=' + ((document.cookie.match(/(?:^|;\\s*)__client_uat=(\\d+)/) || [])[1] || 'none'),
+                'fapi=' + fapi,
+                'fapi_probe=' + fstat,
                 'now=' + Math.floor(Date.now() / 1000),
                 'user=' + (c.user ? 1 : 0)
             ].join(' ');
@@ -186,12 +197,12 @@ def _cookie_reason(msg):
     """把 /server/detailed 的失败原因翻译成人话，用于 TG 通知。"""
     if not msg:
         return "cookie 无效或已过期"
-    if "uat=0" in msg:
-        return "cookie 是登出态（__client_uat=0，没有有效会话），需要重新登录后导出最新 cookie"
+    if "fapi_probe=401" in msg or "fapi_probe=403" in msg:
+        return "Clerk FAPI 拒了这个 __client token（401/403），token 已失效，需要重新登录后导出最新 __client"
     if "no_clerk" in msg:
         return "页面里没加载到 Clerk 脚本，无法取会话"
     if "no_session" in msg:
-        return "Clerk 不认这份 cookie（会话已失效或已过期），需要重新登录后导出最新 cookie"
+        return "Clerk 认了这个 __client，但上面没有有效会话（会话已过期），需要重新登录后导出最新 __client"
     return "取不到 /server/detailed：" + msg[:80]
 
 
@@ -400,17 +411,19 @@ def gate(sb, link, reward, deadline_s=420):
 def main():
     global LAST_DETAILED_ERR
     LAST_DETAILED_ERR = ""
-    cookies = parse_cookies(os.environ.get("PELLA_COOKIE"))
-    if not cookies:
+    jar = parse_cookies(os.environ.get("PELLA_COOKIE"))
+    if not jar:
         log("缺少 PELLA_COOKIE")
         sys.exit(2)
-    if COOKIE_NAME not in cookies and "__session" not in cookies:
-        log("PELLA_COOKIE 里没有 __client / __session，塞进去也不会被 Clerk 认作登录")
+    # 只认 __client 这一个：Clerk 靠它（客户端 token）恢复会话，其余 cookie 不用塞
+    client_cookie = "".join(v for _k, v in jar.items() if _k == COOKIE_NAME)
+    if not client_cookie:
+        log("PELLA_COOKIE 里没有 __client，脚本只认这一个，无法登录")
         sys.exit(2)
 
     log("[0/4] 代理:", PROXY_URL or "(直连)")
     # 只打名字和长度，不打值
-    log("      cookie:", ", ".join(f"{k}({len(v)})" for k, v in cookies.items()))
+    log("      cookie:", f"{COOKIE_NAME}({len(client_cookie)})")
     chromium_args = (
         "--disable-blink-features=AutomationControlled,"
         "--no-sandbox,--disable-dev-shm-usage,--disable-gpu,--window-size=1366,900"
@@ -421,23 +434,21 @@ def main():
 
     with SB(**sb_kwargs) as sb:
         try:
-            # 登录：先到 pella 域，再用 CDP 塞 cookie（整组，一个个塞）
+            # 登录：先到 pella 域，再塞 __client（只这一个）。
+            # 属性照真实浏览器：__client 本身就是 httpOnly，照原样写才不破坏 Clerk 的会话恢复。
             sb.uc_open_with_reconnect("https://www.pella.app/", 3)
-            for k, v in cookies.items():
-                # 真实浏览器里 __session（JWT）是 httpOnly，其余可读；照原样塞进浏览器
-                # 才是 Clerk 认的那套。httpOnly 只按 __session 前缀判定。
-                spec = {
-                    "name": k,
-                    "value": v,
-                    "domain": ".pella.app",
-                    "path": "/",
-                    "secure": True,
-                    "httpOnly": k.startswith("__session"),
-                    "sameSite": "Lax",
-                }
-                r = sb.driver.execute_cdp_cmd("Network.setCookie", spec)
-                if not r.get("success", True):
-                    log(f"      cookie {k} 写入失败:", r)
+            spec = {
+                "name": COOKIE_NAME,
+                "value": client_cookie,
+                "domain": ".pella.app",
+                "path": "/",
+                "secure": True,
+                "httpOnly": True,
+                "sameSite": "Lax",
+            }
+            r = sb.driver.execute_cdp_cmd("Network.setCookie", spec)
+            if not r.get("success", True):
+                log("      cookie 写入失败:", r)
             log("[1/4] 打开服务器页", SERVER_URL)
             sb.uc_open_with_reconnect(SERVER_URL, 3)
             st = get_detailed(sb, 60)
