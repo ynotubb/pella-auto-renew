@@ -56,6 +56,10 @@ fetch('https://clerk.pella.app/v1/client', {credentials:'include'})
 `sessions` 必须 **大于 0** 才算登录态。脚本日志里的 `client_id` 就是注入的 `__client`
 指向的客户端——两个 `client_id` 对不上，说明粘的不是当前浏览器正在用的那个 `__client`。
 
+**更省事的判断**：不用跑上面这句。只要 pella 页面上能正常看到你的服务器列表（没被弹去登录页），
+这个浏览器就是登录态，直接从它的 F12 → Application → Cookies → pella.app 里复制 `__client`
+即可，那份值必然指向一个有会话的客户端。
+
 | Secret | 说明 |
 |---|---|
 | `PELLA_COOKIE` | 登录状态下 DevTools → Application → Cookies 里 **`__client`** 的值（脚本只认这一个；粘整段 Cookie 头时只取 `__client`） |
