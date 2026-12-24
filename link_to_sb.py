@@ -66,8 +66,13 @@ def parse_vless(link):
         except Exception:
             pass
     out = {"type": "vless", "tag": "vless-out", "server": host, "server_port": int(port or 443), "uuid": uuid}
-    is_tls = q.get("security") == ["tls"] or q.get("tls") == ["1"]
-    is_reality = q.get("xtls") == ["2"] or ("pbk" in q and "sid" in q)
+    sec = (q.get("security", [""])[0] or "").lower()
+    is_tls = sec in ("tls", "reality", "xtls") or q.get("tls") == ["1"]
+    is_reality = sec == "reality" or ("pbk" in q and "sid" in q)
+    if is_reality:
+        is_tls = True  # REALITY 也是 TLS 握手，漏了它 vision 直接起不来
+    if q.get("flow") and not is_tls:
+        print("[warn] 链接带 flow 但 security 不是 tls/reality，节点大概率连不上", file=sys.stderr)
     if is_tls:
         alpn = [x for x in (q.get("alpn", [""])[0] or "").split(",") if x]
         out["tls"] = {
