@@ -59,25 +59,33 @@ def tg_send(text):
         log("TG 通知失败:", e)
 
 
-def pick_cookie(raw):
-    """Secret 里可能只填值，也可能粘了整段 Cookie 头（a=1; b=2）。
-    整段时只挑会话那个（COOKIE_NAME，退而求其次 __session）；__cf_bm 之类绑 IP 不塞。"""
+def parse_cookies(raw):
+    """Secret 里可能只填一个值，也可能粘了整段 Cookie 头（a=1; b=2）。
+    整段时全都要——Clerk 少了 __client_uat 就不认登录态，会报 ERR:no_session。
+    __cf_bm / _cf 之类绑出口 IP 的丢掉，换代理出口反而会失效。"""
     raw = (raw or "").strip().strip('"').strip("'")
-    if ";" not in raw:
-        if "=" in raw and raw.split("=", 1)[0].strip().strip('"') == COOKIE_NAME:
-            return raw.split("=", 1)[1].strip().strip('"')
-        return raw
+    if not raw:
+        return {}
+    if ";" not in raw and "=" not in raw:
+        return {COOKIE_NAME: raw}
     parts = {}
     for seg in raw.split(";"):
         seg = seg.strip()
-        if "=" in seg:
-            k, v = seg.split("=", 1)
-            parts[k.strip()] = v.strip().strip('"')
-    if COOKIE_NAME in parts:
-        return parts[COOKIE_NAME]
-    if "__session" in parts:
-        return parts["__session"]
-    return raw
+        if "=" not in seg:
+            continue
+        k, v = seg.split("=", 1)
+        k = k.strip()
+        v = v.strip().strip('"')
+        if not k or k.startswith("__cf") or k.startswith("_cf"):
+            continue
+        parts[k] = v
+    return parts
+
+
+def pick_cookie(raw):
+    """兼容旧调用：只返回 __client 的值。"""
+    c = parse_cookies(raw)
+    return c.get(COOKIE_NAME) or c.get("__session") or ""
 
 
 def is_cuty(link):
@@ -134,7 +142,8 @@ var cb = arguments[arguments.length - 1];
 var id = arguments[0];
 (async function () {
     try {
-        if (!window.Clerk || !window.Clerk.session) { cb('ERR:no_session'); return; }
+        if (!window.Clerk) { cb('ERR:no_clerk cookie=' + document.cookie.replace(/=[^;]*/g, '')); return; }
+        if (!window.Clerk.session) { cb('ERR:no_session cookie=' + document.cookie.replace(/=[^;]*/g, '')); return; }
         var tok = await window.Clerk.session.getToken();
         var r = await fetch('https://api.pella.app/server/detailed?id=' + encodeURIComponent(id), {
             headers: {'Authorization': 'Bearer ' + tok},
@@ -354,15 +363,17 @@ def gate(sb, link, reward, deadline_s=420):
 # ---------------------------------------------------------------- 主流程
 
 def main():
-    cookie = pick_cookie(os.environ.get("PELLA_COOKIE"))
-    if not cookie:
+    cookies = parse_cookies(os.environ.get("PELLA_COOKIE"))
+    if not cookies:
         log("缺少 PELLA_COOKIE")
         sys.exit(2)
-    if ";" in cookie or " " in cookie:
-        log("PELLA_COOKIE 解析后仍含非法字符（分号/空格），请检查 Secret")
+    if COOKIE_NAME not in cookies and "__session" not in cookies:
+        log("PELLA_COOKIE 里没有 __client / __session，塞进去也不会被 Clerk 认作登录")
         sys.exit(2)
 
     log("[0/4] 代理:", PROXY_URL or "(直连)")
+    # 只打名字和长度，不打值
+    log("      cookie:", ", ".join(f"{k}({len(v)})" for k, v in cookies.items()))
     chromium_args = (
         "--disable-blink-features=AutomationControlled,"
         "--no-sandbox,--disable-dev-shm-usage,--disable-gpu,--window-size=1366,900"
@@ -373,20 +384,23 @@ def main():
 
     with SB(**sb_kwargs) as sb:
         try:
-            # 登录：先到 pella 域，再用 CDP 塞 cookie
+            # 登录：先到 pella 域，再用 CDP 塞 cookie（整组，一个个塞）
             sb.uc_open_with_reconnect("https://www.pella.app/", 3)
-            sb.driver.execute_cdp_cmd(
-                "Network.setCookie",
-                {
-                    "name": COOKIE_NAME,
-                    "value": cookie,
+            for k, v in cookies.items():
+                # 只有 __session（JWT）是 httpOnly。__client / __client_uat 必须 JS 可读，
+                # 否则 Clerk 前端拿不到会话，window.Clerk.session 一直是 null。
+                spec = {
+                    "name": k,
+                    "value": v,
                     "domain": ".pella.app",
                     "path": "/",
                     "secure": True,
-                    "httpOnly": True,
+                    "httpOnly": k.startswith("__session"),
                     "sameSite": "Lax",
-                },
-            )
+                }
+                r = sb.driver.execute_cdp_cmd("Network.setCookie", spec)
+                if not r.get("success", True):
+                    log(f"      cookie {k} 写入失败:", r)
             log("[1/4] 打开服务器页", SERVER_URL)
             sb.uc_open_with_reconnect(SERVER_URL, 3)
             st = get_detailed(sb, 60)

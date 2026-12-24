@@ -95,7 +95,9 @@ jobs:
             echo "No need to commit"
           else
             git commit -m "Update time $(TZ=Asia/Shanghai date +'%Y-%m-%d %H:%M:%S')"
-            git push origin main
+            # 推送当前分支，别写死 main：手动在别的分支上跑时 git push origin main 会报
+            # "src refspec main does not match any" 把整轮判成失败
+            git push origin "HEAD:${GITHUB_REF_NAME}" || echo "推送失败，忽略"
           fi
       # 清理历史运行记录：只留本次运行，其余全删（不让记录堆积）。
       # 本步骤跑在本次运行内部，本次的 conclusion 此刻仍是 in_progress，
