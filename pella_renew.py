@@ -158,9 +158,20 @@ async def page_text(page, n=220):
 
 
 async def try_captcha(page, cap):
-    """Turnstile / hCaptcha / reCAPTCHA 的框在跨域 iframe 里，能点就点一下。"""
+    """Turnstile / hCaptcha / reCAPTCHA 的框在跨域 iframe 里，能点就点一下。
+    拿不到 checkbox（嵌套 frame / shadow DOM）就按坐标点 widget 左侧那个方框——
+    CI 的数据中心 IP 上 Turnstile 是交互式，不点它按钮永远 aria-disabled。"""
     if cap["clicks"] >= 10:
         return
+    # 已通过就别乱点
+    try:
+        state = await page.evaluate(
+            "() => { const t = document.querySelector('#turnstile-container'); return t ? t.getAttribute('data-captcha') : ''; }"
+        )
+        if state == "solved":
+            return
+    except Exception:
+        pass
     for sel in (
         "iframe[src*='challenges.cloudflare.com']",
         "iframe[title*='Turnstile']",
@@ -178,6 +189,19 @@ async def try_captcha(page, cap):
                 return
         except Exception:
             continue
+    # 坐标兜底：widget 是 300x65，复选框在左侧约 (26, 32) 处
+    try:
+        box = await page.locator("#turnstile-container").bounding_box()
+        if box and box["width"] > 100 and box["height"] > 40:
+            x = box["x"] + 26
+            y = box["y"] + box["height"] / 2
+            await page.mouse.move(x, y, steps=5)
+            await asyncio.sleep(0.2)
+            await page.mouse.click(x, y)
+            cap["clicks"] += 1
+            log("    按坐标点了验证码框")
+    except Exception:
+        pass
 
 
 async def button_state(page):
