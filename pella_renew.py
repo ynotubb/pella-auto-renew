@@ -394,12 +394,10 @@ def dismiss_insecure(sb):
 def gate(sb, link, reward, deadline_s=420):
     """把一条 cuty 链接的三页门禁走完（Continue → Turnstile → 倒计时 → Go → /renew/）。"""
     log(f"  ▶ 刷 {reward}h: {link}")
-    try:
-        sb.uc_open_with_reconnect(link, 6)
-    except Exception as e:
-        log("    打不开链接:", str(e)[:120])
+    if not open_url(sb, link, tries=3, wait_sel="#submit-button", wait_s=20):
+        log("    门禁页打不开 / 没有提交按钮")
         return False
-    sb.sleep(3)
+    sb.sleep(2)
 
     clicks = 0
     captcha_clicks = 0
@@ -420,7 +418,7 @@ def gate(sb, link, reward, deadline_s=420):
                 renav += 1
                 log(f"      页面上没有提交按钮（疑似被广告跳走），重开门禁链接（第 {renav} 次）")
                 try:
-                    sb.uc_open_with_reconnect(link, 6)
+                    sb.open(link)
                     sb.sleep(3)
                 except Exception as e:
                     log("      重开失败:", str(e)[:120])
@@ -525,6 +523,29 @@ def _input_len(sb, selector):
         return -1
 
 
+def open_url(sb, url, tries=3, wait_sel=None, wait_s=20):
+    """打开页面并等关键元素出现。
+
+    uc_open_with_reconnect 在 UC 模式下偶发「打开了但不渲染」（实测 CI 上一轮能渲染、
+    下一轮 40 秒都等不到表单），改用标准 sb.open + 重试更稳。
+    """
+    for i in range(tries):
+        try:
+            if i == 0:
+                sb.open(url)
+            else:
+                sb.refresh_page()
+        except Exception as e:
+            log(f"      打开失败（第 {i + 1} 次）:", str(e)[:120])
+            sb.sleep(2)
+            continue
+        if wait_sel is None or _wait_sel(sb, wait_sel, wait_s):
+            return True
+        log(f"      第 {i + 1} 次打开后没等到关键元素，重试")
+        sb.sleep(2)
+    return False
+
+
 def _fill(sb, selector, text, label):
     """清空后填入，并核对字符数。
 
@@ -576,14 +597,8 @@ def login_by_email(sb):
     报错文案在 [data-testid="form-feedback-error"]。
     """
     log("[1/4] 邮箱密码登录", LOGIN_URL)
-    try:
-        sb.uc_open_with_reconnect(LOGIN_URL, 6)
-    except Exception as e:
-        log("      打不开登录页:", str(e)[:120])
-        return False
-
-    if not _wait_sel(sb, EMAIL_SEL, 40):
-        log("      登录页 40 秒内没出现邮箱框（页面结构可能变了）")
+    if not open_url(sb, LOGIN_URL, tries=3, wait_sel=EMAIL_SEL, wait_s=20):
+        log("      登录页始终没出现邮箱框（页面结构可能变了）")
         return False
     if not _fill(sb, EMAIL_SEL, PELLA_EMAIL, "邮箱"):
         return False
@@ -665,7 +680,7 @@ def main():
             else:
                 # 登录：先到 pella 域，再塞 __client（只这一个）。
                 # 属性照真实浏览器：__client 本身就是 httpOnly，照原样写才不破坏 Clerk 的会话恢复。
-                sb.uc_open_with_reconnect("https://www.pella.app/", 3)
+                sb.open("https://www.pella.app/")
                 spec = {
                     "name": COOKIE_NAME,
                     "value": client_cookie,
@@ -679,7 +694,7 @@ def main():
                 if not r.get("success", True):
                     log("      cookie 写入失败:", r)
             log("[1/4] 打开服务器页", SERVER_URL)
-            sb.uc_open_with_reconnect(SERVER_URL, 3)
+            sb.open(SERVER_URL)
             st = get_detailed(sb, 60)
             if not st:
                 reason = _cookie_reason(LAST_DETAILED_ERR)
@@ -742,7 +757,7 @@ def main():
                     claimed += 1
 
             log("[3/4] 回读到期时间确认")
-            sb.uc_open_with_reconnect(SERVER_URL, 3)
+            sb.open(SERVER_URL)
             st2 = get_detailed(sb, 60) or {}
             expiry1 = st2.get("expiry", "")
             log(f"      到期(UTC): {expiry0} -> {expiry1} | {human_left(expiry1)}")
