@@ -35,15 +35,26 @@ jobs:
         run: |
           set -e
           if [ -z "$NODE_LINK" ]; then echo "NODE_LINK 没配，直连跑"; exit 0; fi
-          SB_VER=$(curl -sL https://api.github.com/repos/SagerNet/sing-box/releases/latest | jq -r '.tag_name // empty' | sed 's/^v//')
-          [ -n "$SB_VER" ] || SB_VER="1.14.10"
+          V=$(curl -s --max-time 20 https://api.github.com/repos/SagerNet/sing-box/releases/latest | sed -n 's/.*"tag_name": *"v\([^"]*\)".*/\1/p' || true)
+          SB_VER=${V:-1.14.11}
+          echo "sing-box 版本: $SB_VER"
           curl -sL --fail -o sb.tgz "https://github.com/SagerNet/sing-box/releases/download/v${SB_VER}/sing-box-${SB_VER}-linux-amd64.tar.gz"
-          tar xzf sb.tgz && mv "sing-box-${SB_VER}-linux-amd64/sing-box" ./sing-box && chmod +x ./sing-box
+          tar xzf sb.tgz
+          SB_DIR="sing-box-${SB_VER}-linux-amd64"
+          [ -x "$SB_DIR/sing-box" ] || SB_DIR=$(find . -maxdepth 1 -type d -name 'sing-box-*' | head -1)
+          echo "sing-box 目录: $SB_DIR（整目录保留，不动里面的 .so）"
+          "$SB_DIR/sing-box" version | head -3
           python3 link_to_sb.py "$NODE_LINK" > sb.json
-          ./sing-box check -c sb.json
-          nohup ./sing-box run -c sb.json > sb.log 2>&1 &
-          sleep 3
-          echo "出口 IP: $(curl -s --max-time 20 --socks5-hostname 127.0.0.1:1080 https://api.ipify.org || echo '(代理没通)')"
+          "$SB_DIR/sing-box" check -c sb.json
+          nohup "$SB_DIR/sing-box" run -c sb.json > sb.log 2>&1 &
+          sleep 4
+          IP=$(curl -s --max-time 20 --socks5-hostname 127.0.0.1:1080 https://api.ipify.org || true)
+          if [ -n "$IP" ]; then
+            echo "出口 IP: $IP"
+          else
+            echo "（代理没通）sing-box 日志："
+            tail -30 sb.log || true
+          fi
 
       - name: 🚀 运行续期脚本
         env:
