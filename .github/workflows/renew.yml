@@ -23,8 +23,27 @@ jobs:
 
       - name: 🛠️ 安装依赖
         run: |
-          pip install playwright
-          python3 -m playwright install --with-deps chromium
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq xvfb scrot xdotool x11-utils
+          pip install seleniumbase
+          seleniumbase install chromedriver latest
+          python3 -c "import seleniumbase; print('seleniumbase', seleniumbase.__version__)"
+
+      - name: 🧦 起 sing-box 代理（NODE_LINK 没配就直连）
+        env:
+          NODE_LINK: ${{ secrets.NODE_LINK }}
+        run: |
+          set -e
+          if [ -z "$NODE_LINK" ]; then echo "NODE_LINK 没配，直连跑"; exit 0; fi
+          SB_VER=$(curl -sL https://api.github.com/repos/SagerNet/sing-box/releases/latest | jq -r '.tag_name // empty' | sed 's/^v//')
+          [ -n "$SB_VER" ] || SB_VER="1.14.10"
+          curl -sL --fail -o sb.tgz "https://github.com/SagerNet/sing-box/releases/download/v${SB_VER}/sing-box-${SB_VER}-linux-amd64.tar.gz"
+          tar xzf sb.tgz && mv "sing-box-${SB_VER}-linux-amd64/sing-box" ./sing-box && chmod +x ./sing-box
+          python3 link_to_sb.py "$NODE_LINK" > sb.json
+          ./sing-box check -c sb.json
+          nohup ./sing-box run -c sb.json > sb.log 2>&1 &
+          sleep 3
+          echo "出口 IP: $(curl -s --max-time 20 --socks5-hostname 127.0.0.1:1080 https://api.ipify.org || echo '(代理没通)')"
 
       - name: 🚀 运行续期脚本
         env:
@@ -32,8 +51,11 @@ jobs:
           TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
           TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
           SERVER_ID: ${{ secrets.SERVER_ID }}
+          NODE_LINK: ${{ secrets.NODE_LINK }}
+          PROXY_URL: socks5://127.0.0.1:1080
         # 短链门禁（ladder + Turnstile）要真浏览器带界面跑，用 xvfb 提供显示
         run: |
+          if [ -z "$NODE_LINK" ]; then export PROXY_URL=""; fi
           xvfb-run -a python3 pella_renew.py
 
       - name: 📷 上传失败截图

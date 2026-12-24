@@ -1,51 +1,43 @@
 #!/usr/bin/env python3
-"""Pella.app 免费服务器自动续期（Playwright，按真实抓包还原）。
+# -*- coding: utf-8 -*-
+"""Pella 自动续期 —— SeleniumBase UC 模式（过 Cloudflare Turnstile）+ 可选 sing-box 代理出口。
 
-真实流程（2026-12-18 手刷抓包验证）：
+流程：
+1. 注入 Clerk 会话 cookie 打开服务器页；
+2. 用页面里的 Clerk token 调 api.pella.app/server/detailed，拿 expiry / renew_links；
+3. 冷却：last_renew_update + 24h 之内不刷；
+4. 只刷 cuty.io 链接：UC 模式开短链 → Continue → Turnstile（uc_gui_click_captcha 真实鼠标）
+   → 倒计时 → Go（真人鼠标）→ 跳 pella.app/renew/<token> 等 Claiming 完成；
+5. 回读 expiry 确认加上了 → 点 RESTART → TG 通知。
 
-  1. 注入 Clerk 会话 cookie，打开服务器页。页面自己会请求
-     GET /server/detailed?id=<id>，我们从那个 JSON 里取真正的
-     expiry（UTC 的 "HH:MM:SS DD/MM/YYYY"）和 renew_links。
-     页面上那句 "is expiring in -45 Hours" 是前端自己算错的，不能拿来判时间。
-
-  2. 只刷 cuty.io 那条可领链接（srnky.com 那套 32h 不自动做），门禁必须真走完：
-        cuty.io/<slug>  ->  302 cuttty.com/<slug>
-        第 1 页  #submit-button 等 ladder 放开（Continue）
-        第 2 页  Turnstile 验证（I am not a robot）
-        第 3 页  8 秒倒计时（Go）
-        POST cuttty.com/go/<slug> -> 302 https://pella.app/renew/<token>
-        pella 前端自己 POST api.pella.app/server/renew?id=<token>
-        -> {"success":"Server renewed succesfully"}
-
-  3. 回读 /server/detailed 对比 expiry 确认真的加了时长，点 RESTART，发 TG。
-
-环境变量：PELLA_COOKIE / TG_BOT_TOKEN / TG_CHAT_ID / SERVER_ID
+环境变量：
+  PELLA_COOKIE   Clerk 会话 cookie 值（整段 Cookie 头也认，只取 __client）
+  SERVER_ID      pella 服务器 id
+  TG_BOT_TOKEN / TG_CHAT_ID   Telegram 通知
+  PROXY_URL      sing-box 本地 socks5，如 socks5://127.0.0.1:1080（不填直连）
 """
-
-import asyncio
 import datetime as dt
 import json
 import os
-import re
+import random
 import sys
 import time
 import urllib.parse
 import urllib.request
 
-from playwright.async_api import async_playwright
+from selenium.webdriver.common.action_chains import ActionChains
+from seleniumbase import SB
 
 COOKIE_NAME = "__client"
-SERVER_ID = os.environ.get("SERVER_ID") or "51b4682180514daa8f65cc052a16487c"  # 空串也回退默认
+SERVER_ID = os.environ.get("SERVER_ID") or "51b4682180514daa8f65cc052a16487c"
 SERVER_URL = f"https://www.pella.app/server/{SERVER_ID}"
+API_DETAILED = "https://api.pella.app/server/detailed?id=" + SERVER_ID
 TG_BOT_TOKEN = os.environ.get("TG_BOT_TOKEN", "")
 TG_CHAT_ID = os.environ.get("TG_CHAT_ID", "")
+PROXY_URL = (os.environ.get("PROXY_URL") or os.environ.get("PROXY") or "").strip()
 
 TIME_FMT = "%H:%M:%S %d/%m/%Y"
 UTC = dt.timezone.utc
-
-ALLOWED_PAGES: set = set()   # 我们自己开/要用的页面；其它（广告弹的）一律关掉
-DETAILED: dict = {}   # 最近一次 /server/detailed 的响应体
-RENEW: list = []      # 本页发的 /server/renew 结果 (status, body)
 
 
 def log(*a):
@@ -53,8 +45,7 @@ def log(*a):
 
 
 def tg_send(text):
-    if not TG_BOT_TOKEN or not TG_CHAT_ID:
-        log("未配置 TG，跳过通知")
+    if not (TG_BOT_TOKEN and TG_CHAT_ID):
         return
     req = urllib.request.Request(
         f"https://api.telegram.org/bot{TG_BOT_TOKEN}/sendMessage",
@@ -68,8 +59,28 @@ def tg_send(text):
         log("TG 通知失败:", e)
 
 
+def pick_cookie(raw):
+    """Secret 里可能只填值，也可能粘了整段 Cookie 头（a=1; b=2）。
+    整段时只挑会话那个（COOKIE_NAME，退而求其次 __session）；__cf_bm 之类绑 IP 不塞。"""
+    raw = (raw or "").strip().strip('"').strip("'")
+    if ";" not in raw:
+        if "=" in raw and raw.split("=", 1)[0].strip().strip('"') == COOKIE_NAME:
+            return raw.split("=", 1)[1].strip().strip('"')
+        return raw
+    parts = {}
+    for seg in raw.split(";"):
+        seg = seg.strip()
+        if "=" in seg:
+            k, v = seg.split("=", 1)
+            parts[k.strip()] = v.strip().strip('"')
+    if COOKIE_NAME in parts:
+        return parts[COOKIE_NAME]
+    if "__session" in parts:
+        return parts["__session"]
+    return raw
+
+
 def is_cuty(link):
-    """只自动刷 cuty.io 这条链（cuttty.com 是它的落地域名）；srnky.com 那套参数不碰。"""
     host = (urllib.parse.urlsplit(link or "").netloc or "").lower()
     return host.endswith("cuty.io") or host.endswith("cuttty.com")
 
@@ -92,7 +103,6 @@ def fmt_duration(secs):
 
 
 def human_left(s):
-    """expiry 是 UTC 的 "HH:MM:SS DD/MM/YYYY"，跟现在比出剩余/过期多久。"""
     if not s:
         return "未知"
     try:
@@ -102,328 +112,6 @@ def human_left(s):
     if secs < 0:
         return f"已过期 {fmt_duration(-secs)}"
     return f"剩 {fmt_duration(secs)}"
-
-
-# ---------------------------------------------------------------- 页面事件
-
-
-async def on_response(resp):
-    """从页面自己发的请求里拿数据，省得自己算 Authorization。"""
-    try:
-        url, req = resp.url, resp.request
-        if "api.pella.app/server/detailed" in url and req.method == "GET" and resp.status == 200:
-            j = await resp.json()
-            DETAILED.clear()
-            DETAILED.update(j)
-        elif "api.pella.app/server/renew?" in url and req.method == "POST":
-            RENEW.append((resp.status, (await resp.text())[:200]))
-    except Exception:
-        pass
-
-
-async def close_stray_page(p):
-    """假点击/广告会 window.open 出新标签页，留着没用还占内存。"""
-    await asyncio.sleep(1)
-    try:
-        if p not in ALLOWED_PAGES:
-            await p.close()
-    except Exception:
-        pass
-
-
-async def wait_detailed(timeout=90):
-    for _ in range(timeout):
-        if DETAILED:
-            return DETAILED
-        await asyncio.sleep(1)
-    return None
-
-
-async def refresh_state(page, timeout=90):
-    DETAILED.clear()
-    await page.reload(wait_until="domcontentloaded", timeout=60000)
-    return await wait_detailed(timeout)
-
-
-async def page_text(page, n=220):
-    try:
-        return await page.evaluate(
-            "n => (document.body.innerText || '').replace(/\\s+/g, ' ').slice(0, n)", n
-        )
-    except Exception:
-        return "(读不到页面文字)"
-
-
-# ---------------------------------------------------------------- 短链门禁
-
-
-async def try_captcha(page, cap):
-    """Turnstile / hCaptcha / reCAPTCHA 的框在跨域 iframe 里，能点就点一下。
-    拿不到 checkbox（嵌套 frame / shadow DOM）就按坐标点 widget 左侧那个方框——
-    CI 的数据中心 IP 上 Turnstile 是交互式，不点它按钮永远 aria-disabled。"""
-    if cap["clicks"] >= 10:
-        return
-    # 已通过就别乱点
-    try:
-        state = await page.evaluate(
-            "() => { const t = document.querySelector('#turnstile-container'); return t ? t.getAttribute('data-captcha') : ''; }"
-        )
-        if state == "solved":
-            return
-    except Exception:
-        pass
-    for sel in (
-        "iframe[src*='challenges.cloudflare.com']",
-        "iframe[title*='Turnstile']",
-        "iframe[src*='hcaptcha.com']",
-        "iframe[title*='hCaptcha']",
-        "iframe[src*='recaptcha']",
-    ):
-        try:
-            fl = page.frame_locator(sel)
-            box = fl.locator("input[type='checkbox']").first
-            if await box.count() > 0:
-                await box.click(timeout=2000)
-                cap["clicks"] += 1
-                log("    点了验证码框")
-                return
-        except Exception:
-            continue
-    # 坐标兜底：widget 是 300x65，复选框在左侧约 (26, 32) 处
-    try:
-        box = await page.locator("#turnstile-container").bounding_box()
-        if box and box["width"] > 100 and box["height"] > 40:
-            x = box["x"] + 26
-            y = box["y"] + box["height"] / 2
-            await page.mouse.move(x, y, steps=5)
-            await asyncio.sleep(0.2)
-            await page.mouse.click(x, y)
-            cap["clicks"] += 1
-            log("    按坐标点了验证码框")
-    except Exception:
-        pass
-
-
-async def button_state(page):
-    try:
-        return await page.evaluate(
-            """() => {
-                const b = document.querySelector('#submit-button');
-                if (!b) return null;
-                return {
-                    // 站点用 aria-disabled 锁按钮，光看 .disabled 会点早了
-                    disabled: !!b.disabled || b.getAttribute('aria-disabled') === 'true',
-                    ref: b.getAttribute('data-ref') || '',
-                    waiting: b.getAttribute('data-wait-for') || '',
-                    text: (b.textContent || '').replace(/\\s+/g, ' ').trim(),
-                };
-            }"""
-        )
-    except Exception:
-        return None  # 正在导航
-
-
-async def js_click_submit(page):
-    """广告的 iframe 常盖在按钮上，Playwright 的坐标点击会超时；直接触发元素 click。"""
-    await page.evaluate(
-        "() => { const b = document.querySelector('#submit-button'); if (b) b.click(); }"
-    )
-
-
-async def click_submit(page):
-    """先按人的点法：滚到按钮、鼠标移过去、随机偏移点一下。
-    按钮被广告层盖住（elementFromPoint 不是它）或坐标点没引起任何变化，再退回 JS click。"""
-    try:
-        info = await page.evaluate(
-            """() => {
-                const b = document.querySelector('#submit-button');
-                if (!b) return null;
-                b.scrollIntoView({block: 'center'});
-                const r = b.getBoundingClientRect();
-                const cx = r.x + r.width / 2, cy = r.y + r.height / 2;
-                const top = document.elementFromPoint(cx, cy);
-                return {x: r.x, y: r.y, w: r.width, h: r.height,
-                        covered: !(top === b || b.contains(top))};
-            }"""
-        )
-        if info and not info["covered"] and info["w"] > 4 and info["h"] > 4:
-            import random
-            x = info["x"] + info["w"] * random.uniform(0.25, 0.75)
-            y = info["y"] + info["h"] * random.uniform(0.25, 0.75)
-            await page.mouse.move(x, y, steps=random.randint(3, 8))
-            await asyncio.sleep(random.uniform(0.15, 0.4))
-            await page.mouse.click(x, y)
-            return
-    except Exception:
-        pass
-    await js_click_submit(page)
-
-
-async def wait_enabled(page, cap, timeout=150):
-    end = time.time() + timeout
-    while time.time() < end:
-        st = await button_state(page)
-        if st and not st["disabled"]:
-            return st
-        await try_captcha(page, cap)
-        await asyncio.sleep(2)
-    return None
-
-
-async def wait_step_change(page, old_ref, timeout=15):
-    """点完之后等这一页换掉：ref 变了 / URL 变了 / 按钮没了（正在导航）。
-    点了几秒没反应 = 假点击（弹广告去了），返回 False 让上层重点。"""
-    end = time.time() + timeout
-    while time.time() < end:
-        await asyncio.sleep(1.5)
-        try:
-            await page.wait_for_load_state("domcontentloaded", timeout=3000)
-        except Exception:
-            pass
-        if "/renew/" in page.url:
-            return True
-        st = await button_state(page)
-        if st is None or st.get("ref") != old_ref:
-            return True
-    return False
-
-
-async def claim(ctx, item, reward):
-    """把一条可领链接的门禁走完，靠 pella 前端自己发 /server/renew 完成续期。"""
-    link = item.get("link", "")
-    log(f"  ▶ 刷 {reward}h: {link}")
-    n0 = len(RENEW)
-    page = await ctx.new_page()
-    ALLOWED_PAGES.add(page)
-    cap = {"clicks": 0}
-    try:
-        try:
-            await page.goto(link, wait_until="domcontentloaded", timeout=60000)
-        except Exception as e:
-            log("    打不开链接:", e)
-            return False
-
-        # 每次 Go 假跳（302 回同一个短链首页）要再走一遍 first→captcha→show，
-        # 实测 HAR 里连点 3 次 Go 才真跳 pella，一轮假循环就烧掉 3 次点击，所以给到 30。
-        tries = 0
-        while tries < 30 and "/renew/" not in page.url:
-            st = await wait_enabled(page, cap, 150)
-            if not st:
-                log("    ✗ 门禁没走完（按钮一直没解锁），页面:", await page_text(page))
-                await page.screenshot(path=f"fail_{reward}h.png")
-                return False
-            ref = st.get("ref") or ""
-            tries += 1
-            log(f"    第 {tries} 次点击 [{st.get('text', '')}] (ref={ref})")
-            try:
-                await click_submit(page)
-            except Exception as e:
-                log("    点击失败:", e)
-                await page.screenshot(path=f"fail_{reward}h.png")
-                return False
-            if await wait_step_change(page, ref, 15):
-                log("      页面换了")
-            else:
-                log("      没跳转（多半弹了广告），等 2 秒重点")
-                await asyncio.sleep(2)
-
-        if "/renew/" not in page.url:
-            log("    ✗ 没走到 pella 续期页，停在:", page.url[:110])
-            log("    页面:", await page_text(page))
-            await page.screenshot(path=f"fail_{reward}h.png")
-            return False
-
-        log("    到达续期页:", page.url[:100])
-        for _ in range(60):
-            if len(RENEW) > n0:
-                break
-            await asyncio.sleep(1)
-        if len(RENEW) > n0:
-            # /renew 页还在 Claiming 时提前关页会掐断领取请求，等它跑完
-            for _ in range(60):
-                try:
-                    if "claiming" not in (await page.content()).lower():
-                        break
-                except Exception:
-                    break
-                await asyncio.sleep(2)
-            code, body = RENEW[-1]
-            log(f"    /server/renew -> HTTP {code} {body}")
-            if "renewed" in body.lower():
-                return True
-            log("    ✗ 服务端没认这一条")
-            return False
-        log("    ✗ 页面没发 /server/renew（没登录或被拦）")
-        await page.screenshot(path=f"fail_{reward}h.png")
-        return False
-    finally:
-        ALLOWED_PAGES.discard(page)
-        await page.close()
-
-
-# ---------------------------------------------------------------- 主流程
-
-
-async def click_restart(page):
-    try:
-        btn = page.locator("button", has_text=re.compile(r"^\s*RESTART\s*$", re.I)).first
-        await btn.click(timeout=15000)
-        log("已点 RESTART，等 60 秒让服务器起来")
-        await asyncio.sleep(60)
-        return True
-    except Exception as e:
-        log("没点到 RESTART:", e)
-        return False
-
-
-async def click_start(page):
-    """服务器没在跑（STOPPED/SUSPENDED）先把 START 点起来，不然续完还是停的。"""
-    try:
-        hit = await page.evaluate(
-            """() => {
-                const bs = [...document.querySelectorAll('button')];
-                const b = bs.find(x => (x.textContent || '').trim().toUpperCase() === 'START');
-                if (!b) return false;
-                b.scrollIntoView({block: 'center'});
-                b.click();
-                return true;
-            }"""
-        )
-        if not hit:
-            log("      页面上没有 START 按钮")
-            return False
-        log("      已点 START，等 15 秒")
-        await asyncio.sleep(15)
-        return True
-    except Exception as e:
-        log("      点 START 失败:", e)
-        return False
-
-
-async def cooling(page, links):
-    """续期按钮还在冷却时，锚点 class 会带 opacity-50 / pointer-events-none。
-    只看这次要刷的那几条链接：页面上的其它链接（已领过的）本来就灰着，拿它们判会误报。"""
-    hrefs = [l.get("link") for l in (links or []) if l.get("link")]
-    if not hrefs:
-        return False
-    try:
-        hit = await page.evaluate(
-            r"""hrefs => {
-                const as = [...document.querySelectorAll('a[href]')];
-                for (const a of as) {
-                    const h = a.getAttribute('href') || '';
-                    if (!hrefs.some(x => h === x || h.includes(x) || x.includes(h))) continue;
-                    if (/opacity-50|pointer-events-none/.test(a.className || '')) return h;
-                }
-                return '';
-            }""",
-            hrefs,
-        )
-        if hit:
-            log(f"      冷却中的链接: {hit}")
-        return bool(hit)
-    except Exception:
-        return False
 
 
 def cooldown_left(st):
@@ -439,29 +127,231 @@ def cooldown_left(st):
     return max(0.0, (end - dt.datetime.now(UTC)).total_seconds())
 
 
-def pick_cookie(raw):
-    """Secret 里可能只填值，也可能粘了整段 Cookie 头（a=1; b=2）。
-    整段时只挑会话那个（COOKIE_NAME，退而求其次 __session），其它 cookie 一律不设——
-    __cf_bm 之类绑 IP，硬塞进去反而会被 Cloudflare 挡。"""
-    raw = (raw or "").strip().strip('"').strip("'")
-    if ";" not in raw:
-        if "=" in raw and raw.split("=", 1)[0].strip().strip('"') == COOKIE_NAME:
-            return raw.split("=", 1)[1].strip().strip('"')
-        return raw
-    parts = {}
-    for seg in raw.split(";"):
-        seg = seg.strip()
-        if "=" in seg:
-            k, v = seg.split("=", 1)
-            parts[k.strip()] = v.strip().strip('"')
-    if COOKIE_NAME in parts:
-        return parts[COOKIE_NAME]
-    if "__session" in parts:
-        return parts["__session"]
-    return raw
+# ---------------------------------------------------------------- 浏览器里的小工具
+
+FETCH_DETAILED_JS = """
+var cb = arguments[arguments.length - 1];
+var id = arguments[0];
+(async function () {
+    try {
+        if (!window.Clerk || !window.Clerk.session) { cb('ERR:no_session'); return; }
+        var tok = await window.Clerk.session.getToken();
+        var r = await fetch('https://api.pella.app/server/detailed?id=' + encodeURIComponent(id), {
+            headers: {'Authorization': 'Bearer ' + tok},
+            credentials: 'include'
+        });
+        cb(await r.text());
+    } catch (e) { cb('ERR:' + e); }
+})();
+"""
+
+BTN_JS = r"""
+var b = document.querySelector('#submit-button');
+if (!b) return null;
+return {disabled: !!b.disabled || b.getAttribute('aria-disabled') === 'true',
+        ref: b.getAttribute('data-ref') || '',
+        text: (b.textContent || '').replace(/\s+/g, ' ').trim()};
+"""
 
 
-async def main():
+def get_detailed(sb, timeout=60):
+    """用页面里的 Clerk token 直接调 /server/detailed。"""
+    end = time.time() + timeout
+    last = ""
+    while time.time() < end:
+        try:
+            out = sb.execute_async_script(FETCH_DETAILED_JS, SERVER_ID)
+        except Exception as e:
+            out = "ERR:" + str(e)
+        last = out
+        if out and not out.startswith("ERR"):
+            try:
+                return json.loads(out)
+            except Exception:
+                pass
+        sb.sleep(2)
+    log("      拿不到 /server/detailed:", str(last)[:120])
+    return None
+
+
+def refresh(sb, timeout=60):
+    try:
+        sb.refresh_page()
+    except Exception:
+        pass
+    return get_detailed(sb, timeout)
+
+
+def button_state(sb):
+    try:
+        return sb.execute_script(BTN_JS)
+    except Exception:
+        return None  # 正在导航 / 会话抖动
+
+
+def safe_url(sb):
+    try:
+        return sb.get_current_url() or ""
+    except Exception:
+        return ""
+
+
+def close_extras(sb):
+    """广告/假点击会弹新标签页，关掉回到主窗口。"""
+    try:
+        handles = sb.driver.window_handles
+        if len(handles) > 1:
+            for h in handles[1:]:
+                try:
+                    sb.driver.switch_to.window(h)
+                    sb.driver.close()
+                except Exception:
+                    pass
+            sb.driver.switch_to.window(handles[0])
+    except Exception:
+        pass
+
+
+def human_click(sb, selector):
+    """真人鼠标：滚到元素、随机偏移、停一下再点。"""
+    try:
+        el = sb.wait_for_element(selector, timeout=3)
+        sb.scroll_to(selector)
+        sb.sleep(0.3)
+        w, h = el.size["width"], el.size["height"]
+        x = random.randint(int(w * 0.2), int(w * 0.8))
+        y = random.randint(int(h * 0.2), int(h * 0.8))
+        ac = ActionChains(sb.driver)
+        ac.move_to_element_with_offset(el, x - w // 2, y - h // 2)
+        ac.pause(random.uniform(0.3, 0.7))
+        ac.click()
+        ac.perform()
+        return True
+    except Exception as e:
+        log("      真人点击失败:", str(e)[:120])
+        return False
+
+
+def click_by_text(sb, label):
+    try:
+        hit = sb.execute_script(
+            """
+            var want = arguments[0], bs = document.querySelectorAll('button');
+            for (var i = 0; i < bs.length; i++) {
+                var b = bs[i];
+                if ((b.textContent || '').trim().toUpperCase() === want) {
+                    b.scrollIntoView({block: 'center'});
+                    b.click();
+                    return true;
+                }
+            }
+            return false;
+            """,
+            label,
+        )
+        return bool(hit)
+    except Exception:
+        return False
+
+
+def click_start(sb):
+    if not click_by_text(sb, "START"):
+        log("      页面上没有 START 按钮")
+        return False
+    log("      已点 START，等 15 秒")
+    sb.sleep(15)
+    return True
+
+
+def click_restart(sb):
+    return click_by_text(sb, "RESTART")
+
+
+# ---------------------------------------------------------------- 短链门禁
+
+def gate(sb, link, reward, deadline_s=420):
+    """把一条 cuty 链接的三页门禁走完（Continue → Turnstile → 倒计时 → Go → /renew/）。"""
+    log(f"  ▶ 刷 {reward}h: {link}")
+    try:
+        sb.uc_open_with_reconnect(link, 6)
+    except Exception as e:
+        log("    打不开链接:", str(e)[:120])
+        return False
+    sb.sleep(3)
+
+    clicks = 0
+    captcha_clicks = 0
+    end = time.time() + deadline_s
+    while time.time() < end:
+        if "/renew/" in safe_url(sb):
+            break
+        close_extras(sb)
+        st = button_state(sb)
+        if st is None:
+            sb.sleep(1.5)
+            continue
+        if st["disabled"]:
+            # 锁着：captcha 页用 UC 的 GUI 点验证码框（真实鼠标）
+            if st["ref"] == "captcha" and captcha_clicks < 12:
+                try:
+                    sb.uc_gui_click_captcha()
+                    captcha_clicks += 1
+                    log("    点了验证码框")
+                except Exception as e:
+                    log("    uc_gui_click_captcha 异常:", str(e)[:120])
+            sb.sleep(2)
+            continue
+
+        clicks += 1
+        ref = st["ref"]
+        log(f"    第 {clicks} 次点击 [{st['text']}] (ref={ref})")
+        try:
+            if ref == "show":
+                # Go：先真人鼠标点，没反应（被广告层挡了/假跳）退回 JS click
+                human_click(sb, "#submit-button")
+                sb.sleep(2.5)
+                close_extras(sb)
+                if button_state(sb) == st and "/renew/" not in safe_url(sb):
+                    log("      真人点击没反应，退回 JS click")
+                    sb.js_click("#submit-button")
+            else:
+                sb.js_click("#submit-button")
+        except Exception as e:
+            log("      点击失败:", str(e)[:120])
+        sb.sleep(2.5)
+        close_extras(sb)
+        if clicks > 40:
+            break
+
+    url = safe_url(sb)
+    if "/renew/" not in url:
+        log("    ✗ 没走到 pella 续期页，停在:", url[:110])
+        try:
+            txt = sb.execute_script("return (document.body.innerText||'').replace(/\\s+/g,' ').slice(0,200)")
+        except Exception:
+            txt = "(读不到页面文字)"
+        log("    页面:", txt)
+        try:
+            sb.save_screenshot(f"fail_{reward}h.png")
+        except Exception:
+            pass
+        return False
+
+    log("    到达续期页:", url[:100])
+    # /renew 页还在 Claiming 时提前离开会掐断领取请求
+    for _ in range(60):
+        try:
+            if "claiming" not in (sb.get_page_source() or "").lower():
+                break
+        except Exception:
+            break
+        sb.sleep(2)
+    return True
+
+
+# ---------------------------------------------------------------- 主流程
+
+def main():
     cookie = pick_cookie(os.environ.get("PELLA_COOKIE"))
     if not cookie:
         log("缺少 PELLA_COOKIE")
@@ -470,145 +360,136 @@ async def main():
         log("PELLA_COOKIE 解析后仍含非法字符（分号/空格），请检查 Secret")
         sys.exit(2)
 
-    headless = os.environ.get("PELLA_HEADLESS", "0") == "1"
+    log("[0/4] 代理:", PROXY_URL or "(直连)")
+    chromium_args = (
+        "--disable-blink-features=AutomationControlled,"
+        "--no-sandbox,--disable-dev-shm-usage,--disable-gpu,--window-size=1366,900"
+    )
+    sb_kwargs = dict(uc=True, headless=False, headed=True, incognito=True, chromium_arg=chromium_args)
+    if PROXY_URL:
+        sb_kwargs["proxy"] = PROXY_URL
 
-    async with async_playwright() as pw:
-        browser = await pw.chromium.launch(
-            headless=headless,
-            args=[
-                "--disable-blink-features=AutomationControlled",
-                "--no-sandbox",
-                "--disable-dev-shm-usage",
-                "--lang=en-US",
-            ],
-        )
-        ctx = await browser.new_context(locale="en-US", viewport={"width": 1366, "height": 900})
-        await ctx.add_init_script(
-            "Object.defineProperty(navigator, 'webdriver', {get: () => undefined});"
-        )
-        await ctx.add_cookies(
-            [
+    with SB(**sb_kwargs) as sb:
+        try:
+            # 登录：先到 pella 域，再用 CDP 塞 cookie
+            sb.uc_open_with_reconnect("https://www.pella.app/", 3)
+            sb.driver.execute_cdp_cmd(
+                "Network.setCookie",
                 {
                     "name": COOKIE_NAME,
                     "value": cookie,
                     "domain": ".pella.app",
                     "path": "/",
-                    "expires": -1,
-                    "httpOnly": True,
                     "secure": True,
+                    "httpOnly": True,
                     "sameSite": "Lax",
-                }
-            ]
-        )
-        ctx.on("response", on_response)
-        ctx.on("page", close_stray_page)
-
-        page = await ctx.new_page()
-        ALLOWED_PAGES.add(page)
-        log("[1/4] 打开服务器页", SERVER_URL)
-        await page.goto(SERVER_URL, wait_until="domcontentloaded", timeout=60000)
-        st = await wait_detailed(90)
-        if not st:
-            log("✗ 没等到 /server/detailed —— cookie 多半失效了，当前 URL:", page.url)
-            await page.screenshot(path="login_fail.png")
-            tg_send(
-                "🇫🇷 Pella 续期通知\n❌ 续期失败：cookie 已失效（服务器页打不开），请重新导出 PELLA_COOKIE。"
+                },
             )
-            await browser.close()
-            sys.exit(1)
+            log("[1/4] 打开服务器页", SERVER_URL)
+            sb.uc_open_with_reconnect(SERVER_URL, 3)
+            st = get_detailed(sb, 60)
+            if not st:
+                log("✗ 没拿到 /server/detailed —— cookie 多半失效了，当前 URL:", sb.get_current_url())
+                try:
+                    sb.save_screenshot("login_fail.png")
+                except Exception:
+                    pass
+                tg_send("🇫🇷 Pella 续期通知\n❌ 续期失败：cookie 已失效（服务器页打不开），请重新导出 PELLA_COOKIE。")
+                return
 
-        expiry0 = st.get("expiry", "")
-        links = [l for l in (st.get("renew_links") or []) if not l.get("claimed")]
-        cuty_links = [l for l in links if is_cuty(l.get("link"))]
-        skipped = [l for l in links if not is_cuty(l.get("link"))]
-        log(f"      状态: {st.get('status')} | 到期(UTC): {expiry0} | {human_left(expiry0)}")
-        log(f"      detailed 字段: {','.join(sorted(st.keys()))}")
-        log(f"      last_renew_update: {st.get('last_renew_update')}")
-        log(f"      可领链接 {len(links)} 条（只刷 cuty，{len(cuty_links)} 条）:")
-        for l in cuty_links:
-            log(f"        {l.get('reward')}h  {l.get('link')}")
-        for l in skipped:
-            log(f"        [跳过] {l.get('reward')}h  {l.get('link')}")
+            expiry0 = st.get("expiry", "")
+            links = [l for l in (st.get("renew_links") or []) if not l.get("claimed")]
+            cuty_links = [l for l in links if is_cuty(l.get("link"))]
+            skipped = [l for l in links if not is_cuty(l.get("link"))]
+            log(f"      状态: {st.get('status')} | 到期(UTC): {expiry0} | {human_left(expiry0)}")
+            log(f"      last_renew_update: {st.get('last_renew_update')}")
+            log(f"      可领链接 {len(links)} 条（只刷 cuty，{len(cuty_links)} 条）:")
+            for l in cuty_links:
+                log(f"        {l.get('reward')}h  {l.get('link')}")
+            for l in skipped:
+                log(f"        [跳过] {l.get('reward')}h  {l.get('link')}")
 
-        if not cuty_links:
-            log("[2/4] 没有可领链接，直接看时间")
-            log("[4/4] 结束")
-            tg_send(
-                "🇫🇷 Pella 续期通知\nℹ️ 今天没有 cuty 链接可刷（已领过 / 只剩其它短链，跳过）\n"
-                f"⏱ 到期(UTC)：{expiry0}（{human_left(expiry0)}）\n"
-                f"🖥️ 服务器状态：{st.get('status')}"
-            )
-            await browser.close()
-            return
+            if not cuty_links:
+                log("[2/4] 没有可领链接，直接看时间")
+                log("[4/4] 结束")
+                tg_send(
+                    "🇫🇷 Pella 续期通知\nℹ️ 今天没有 cuty 链接可刷（已领过 / 只剩其它短链，跳过）\n"
+                    f"⏱ 到期(UTC)：{expiry0}（{human_left(expiry0)}）\n"
+                    f"🖥️ 服务器状态：{st.get('status')}"
+                )
+                return
 
-        # 服务器没在跑就先拉起来（照抄原项目：先 START 再判时间）
-        if (st.get("status") or "").lower() != "running":
-            log("      状态不是 running，先点 START")
-            if await click_start(page):
-                st = await refresh_state(page, 90) or st
-                expiry0 = st.get("expiry", expiry0)
-                log(f"      起来后: {st.get('status')} | 到期(UTC): {expiry0} | {human_left(expiry0)}")
+            # 冷却：从 last_renew_update 起算 24 小时
+            left = cooldown_left(st)
+            if left > 0:
+                log(f"[2/4] 还在冷却，还有 {fmt_duration(left)}（上次续期 {st.get('last_renew_update')}）")
+                tg_send(
+                    "🇫🇷 Pella 续期通知\n🕒 还在冷却（上次续期起 24 小时），这轮不刷\n"
+                    f"⏱ 到期(UTC)：{expiry0}（{human_left(expiry0)}）\n"
+                    f"🔁 上次续期：{st.get('last_renew_update')}（还剩 {fmt_duration(left)} 解冻）\n"
+                    f"🖥️ 服务器状态：{st.get('status')}"
+                )
+                return
 
-        # 冷却：从 last_renew_update 起算 24 小时。锚点变灰不能当冷却——服务器过期时它也灰。
-        left = cooldown_left(st)
-        if left > 0:
-            log(f"[2/4] 还在冷却，还有 {fmt_duration(left)}（上次续期 {st.get('last_renew_update')}）")
-            tg_send(
-                "🇫🇷 Pella 续期通知\n"
-                "🕒 还在冷却（上次续期起 24 小时），这轮不刷\n"
-                f"⏱ 到期(UTC)：{expiry0}（{human_left(expiry0)}）\n"
-                f"🔁 上次续期：{st.get('last_renew_update')}（还剩 {fmt_duration(left)} 解冻）\n"
-                f"🖥️ 服务器状态：{st.get('status')}"
-            )
-            await browser.close()
-            return
-        if await cooling(page, cuty_links):
-            log("      锚点是灰的，但按 last_renew_update 算冷却已过，照样刷")
+            # 服务器没在跑就先拉起来
+            if (st.get("status") or "").lower() != "running":
+                log("      状态不是 running，先点 START")
+                if click_start(sb):
+                    st2 = refresh(sb, 60)
+                    if st2:
+                        st = st2
+                        expiry0 = st.get("expiry", expiry0)
+                    log(f"      起来后: {st.get('status')} | 到期(UTC): {expiry0} | {human_left(expiry0)}")
 
-        log("[2/4] 开始刷 cuty 门禁")
-        claimed = 0
-        for item in cuty_links:
-            if await claim(ctx, item, item.get("reward")):
-                claimed += 1
+            log("[2/4] 开始刷 cuty 门禁")
+            claimed = 0
+            for item in cuty_links:
+                if gate(sb, item.get("link"), item.get("reward")):
+                    claimed += 1
 
-        log("[3/4] 回读到期时间确认")
-        st2 = await refresh_state(page, 90)
-        expiry1 = (st2 or {}).get("expiry", "")
-        log(f"      到期(UTC): {expiry0} -> {expiry1} | {human_left(expiry1)}")
+            log("[3/4] 回读到期时间确认")
+            sb.uc_open_with_reconnect(SERVER_URL, 3)
+            st2 = get_detailed(sb, 60) or {}
+            expiry1 = st2.get("expiry", "")
+            log(f"      到期(UTC): {expiry0} -> {expiry1} | {human_left(expiry1)}")
 
-        added = False
-        if expiry0 and expiry1:
+            added = False
+            if expiry0 and expiry1:
+                try:
+                    added = parse_expiry(expiry1) > parse_expiry(expiry0)
+                except Exception:
+                    added = expiry1 != expiry0
+
+            restart_note = ""
+            if added and (st2.get("status") or "") == "running":
+                restart_note = "🔄 已点 RESTART。" if click_restart(sb) else "⚠️ 没点到 RESTART，节点可能还要手动重启。"
+
+            log("[4/4] 发通知")
+            if added:
+                msg = (
+                    "🇫🇷 Pella 续期通知\n"
+                    f"✅ 续期成功：{claimed} 条链接\n"
+                    f"⏱ 到期(UTC)：{expiry0} → {expiry1}\n"
+                    f"⏳ 现在 {human_left(expiry1)}\n"
+                    f"{restart_note}\n"
+                    f"🖥️ 服务器状态：{st2.get('status')}"
+                )
+            else:
+                msg = (
+                    "🇫🇷 Pella 续期通知\n"
+                    "⚠️ 没续上：到期时间没变\n"
+                    f"cuty 链接 {len(cuty_links)} 条，成功 {claimed} 条\n"
+                    f"⏱ 到期(UTC)：{expiry1 or expiry0}（{human_left(expiry1 or expiry0)}）\n"
+                    f"🖥️ 服务器状态：{st2.get('status')}"
+                )
+            log(msg)
+            tg_send(msg)
+        finally:
             try:
-                added = parse_expiry(expiry1) > parse_expiry(expiry0)
+                sb.driver.quit()
             except Exception:
-                added = expiry1 != expiry0
-
-        restart_note = ""
-        if added and (st2 or {}).get("status") == "running":
-            restart_note = "🔄 已点 RESTART。" if await click_restart(page) else "⚠️ 没点到 RESTART，节点可能还要手动重启。"
-
-        log("[4/4] 发通知")
-        if added:
-            msg = (
-                "🇫🇷 Pella 续期通知\n"
-                f"✅ 续期成功：{claimed} 条链接\n"
-                f"⏱ 到期(UTC)：{expiry0} → {expiry1}\n"
-                f"⏳ 现在 {human_left(expiry1)}\n"
-                f"{restart_note}\n"
-                f"🖥️ 服务器状态：{(st2 or {}).get('status')}"
-            )
-        else:
-            msg = (
-                "🇫🇷 Pella 续期通知\n"
-                "⚠️ 没续上：到期时间没变\n"
-                f"cuty 链接 {len(cuty_links)} 条，成功 {claimed} 条\n"
-                f"⏱ 到期(UTC)：{expiry1 or expiry0}（{human_left(expiry1 or expiry0)}）\n"
-                f"🖥️ 服务器状态：{(st2 or {}).get('status')}"
-            )
-        log(msg)
-        tg_send(msg)
-        await browser.close()
+                pass
 
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    main()

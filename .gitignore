@@ -1,0 +1,10 @@
+.venv/
+__pycache__/
+*.pyc
+downloaded_files/
+fail_*.png
+login_fail.png
+sb.json
+sb.tgz
+sb.log
+sing-box

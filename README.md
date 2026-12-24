@@ -20,10 +20,12 @@ cuty 短链广告门禁真走完，最后由 pella 续期页自己把时长加�
 
 ## 实现要点
 
-- Playwright + Chromium，`headless=False` 运行（CI 里套 `xvfb-run -a`）：短链门禁要真浏览器。
+- SeleniumBase UC 模式 + Chromium，`headless=False` 运行（CI 里套 `xvfb-run -a`）：
+  Turnstile 在数据中心 IP 上是交互式挑战，普通 Playwright 点不动，UC 模式用真实鼠标事件 + 去 CDP 痕迹才能过。
 - 按钮用 `aria-disabled` 锁，光看 `.disabled` 会点早。
-- 广告 iframe 常盖住按钮，Playwright 坐标点击会超时 → 直接触发元素的 `click()`。
-- 时间一律以 API 返回的 `expiry`（UTC）为准。
+- 广告 iframe / 假跳常让点击不生效：captcha 页用 `uc_gui_click_captcha()`，Go 页先真实鼠标点、没反应再退 JS click。
+- 时间一律以 API 返回的 `expiry`（UTC）为准；冷却看 `last_renew_update + 24h`，不看锚点灰不灰。
+- 可选 sing-box 代理出口（`NODE_LINK`），住宅 IP 过 Turnstile 更稳。
 
 ## 定时
 
@@ -35,12 +37,15 @@ cuty 短链广告门禁真走完，最后由 pella 续期页自己把时长加�
 
 ## Secrets（仓库 Settings -> Secrets and variables -> Actions）
 
+⚠️ `PELLA_COOKIE` 填单条 cookie 的**值**即可；如果直接粘了整段 Cookie 请求头（`a=1; b=2` 那种），脚本只挑 `__client`。
+
 | Secret | 说明 |
 |---|---|
 | `PELLA_COOKIE` | 登录 pella 后 DevTools → Application → Cookies 里那个 Clerk 会话 cookie 的值 |
 | `TG_BOT_TOKEN` | Telegram 机器人 token（通知用） |
 | `TG_CHAT_ID` | Telegram 通知目标 chat id |
 | `SERVER_ID` | pella 服务器 id（服务器页 URL `/server/<id>` 里那串）；不填则用默认那台 |
+| `NODE_LINK` | 可选。代理分享链接（`hysteria2://` / `vless://` / `vmess://`），脚本会转成 sing-box 配置让浏览器走它出口；不填就直连 |
 
 ## 手动触发
 
