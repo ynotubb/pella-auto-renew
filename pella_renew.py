@@ -194,9 +194,12 @@ var id = arguments[0];
             return;
         }
         var tok = await window.Clerk.session.getToken();
+        // 只带 Bearer 令牌，不要 credentials:'include'：api.pella.app 的响应是
+        // access-control-allow-origin: * 且不带 allow-credentials，带凭证的跨域
+        // 请求会被浏览器拦掉，fetch 直接抛 TypeError: Failed to fetch（前端自身
+        // 就是这么调的，实测 2026-12-24）。
         var r = await fetch('https://api.pella.app/server/detailed?id=' + encodeURIComponent(id), {
-            headers: {'Authorization': 'Bearer ' + tok},
-            credentials: 'include'
+            headers: {'Authorization': 'Bearer ' + tok}
         });
         cb(await r.text());
     } catch (e) { cb('ERR:' + e); }
