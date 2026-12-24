@@ -161,8 +161,6 @@ def main():
                 "tag": "mixed-in",
                 "listen": "127.0.0.1",
                 "listen_port": INBOUND_PORT,
-                "sniff": True,
-                "sniff_override_destination": True,
             }
         ],
         "outbounds": [outbound],
