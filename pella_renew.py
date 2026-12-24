@@ -376,17 +376,28 @@ async def click_start(page):
         return False
 
 
-async def cooling(page):
-    """续期按钮还在冷却时，锚点 class 会带 opacity-50 / pointer-events-none，点了也白点。"""
+async def cooling(page, links):
+    """续期按钮还在冷却时，锚点 class 会带 opacity-50 / pointer-events-none。
+    只看这次要刷的那几条链接：页面上的其它链接（已领过的）本来就灰着，拿它们判会误报。"""
+    hrefs = [l.get("link") for l in (links or []) if l.get("link")]
+    if not hrefs:
+        return False
     try:
-        return await page.evaluate(
-            r"""() => {
+        hit = await page.evaluate(
+            r"""hrefs => {
                 const as = [...document.querySelectorAll('a[href]')];
-                const linkRe = /(cuty\.io|cuttty\.com|srnky\.com|tpi\.li)/i;
-                return as.some(a => linkRe.test(a.getAttribute('href') || '')
-                    && /opacity-50|pointer-events-none/.test(a.className || ''));
-            }"""
+                for (const a of as) {
+                    const h = a.getAttribute('href') || '';
+                    if (!hrefs.some(x => h === x || h.includes(x) || x.includes(h))) continue;
+                    if (/opacity-50|pointer-events-none/.test(a.className || '')) return h;
+                }
+                return '';
+            }""",
+            hrefs,
         )
+        if hit:
+            log(f"      冷却中的链接: {hit}")
+        return bool(hit)
     except Exception:
         return False
 
@@ -500,7 +511,7 @@ async def main():
                 log(f"      起来后: {st.get('status')} | 到期(UTC): {expiry0} | {human_left(expiry0)}")
 
         # 按钮冷却中就别刷了，白点一轮
-        if await cooling(page):
+        if await cooling(page, cuty_links):
             log("[2/4] 续期按钮还在冷却，今天先不刷")
             tg_send(
                 "🇫🇷 Pella 续期通知\n"
