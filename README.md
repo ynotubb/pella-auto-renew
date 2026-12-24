@@ -27,7 +27,10 @@ cuty 短链广告门禁真走完，最后由 pella 续期页自己把时长加�
 
 ## 定时
 
-- 每天北京时间 06:30 / 18:30（`30 22 * * *` / `30 10 * * *` UTC）。
+- 一天三次：UTC 00:30 / 08:30 / 16:30（北京 08:30 / 16:30 / 00:30），cron `30 0,8,16 * * *`。
+- 续期按钮有 24 小时冷却（`/server/detailed` 的 `last_renew_update` 起算），
+  页面上锚点带 `opacity-50` / `pointer-events-none` 就是还在冷却 → 当轮直接退出并通知，
+  解冻后最近的那一次 run 才会真去刷。
 - 没有 cuty 链接时只汇报剩余时间，不报错。
 
 ## Secrets（仓库 Settings -> Secrets and variables -> Actions）
