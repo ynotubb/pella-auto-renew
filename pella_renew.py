@@ -145,6 +145,39 @@ def cooldown_left(st):
     return max(0.0, (end - dt.datetime.now(UTC)).total_seconds())
 
 
+# 冷却只剩这么多时，等它解冻再续，而不是直接放弃这一轮。
+# 到期点和解冻点是同一个点（到期 = 续期时刻 + 24h，冷却也是），不等的话这次 run
+# 只能放弃，服务器要空等到下一次 run 才会被续上。
+COOLDOWN_WAIT_MAX = 30 * 60
+
+
+def wait_cooldown(sb, st, seconds):
+    """等冷却解冻（last_renew_update + 24h），最多等 seconds 秒。返回是否等到。
+
+    分片睡（每次最多 4 分钟），避免一次睡太久、也方便日志看出来在等。
+    """
+    lru = (st or {}).get("last_renew_update")
+    if not lru:
+        return False
+    try:
+        release = parse_expiry(lru) + dt.timedelta(hours=24)
+    except Exception:
+        return False
+    end = time.time() + seconds
+    while True:
+        now_dt = dt.datetime.now(UTC)
+        if release <= now_dt:
+            return True
+        remain = end - time.time()
+        if remain <= 0:
+            break
+        left = (release - now_dt).total_seconds()
+        sb.sleep(min(max(left, 1.0), 240.0, remain))
+    # 睡满预算后再确认一次：最后一段 sleep 可能正好睡到解冻点，
+    # 不能因为循环按预算退出就直接判「没等到」。
+    return release <= dt.datetime.now(UTC)
+
+
 # ---------------------------------------------------------------- 浏览器里的小工具
 
 FETCH_DETAILED_JS = """
@@ -688,7 +721,7 @@ def main():
             if use_email:
                 if not login_by_email(sb):
                     tg_send(
-                        "🇫🇷 Pella 续期通知\n❌ 续期失败：邮箱密码登录没成功"
+                        "🇺🇸 Pella 续期通知\n❌ 续期失败：邮箱密码登录没成功"
                         "（账号密码不对，或登录页结构变了），请检查 PELLA_EMAIL / PELLA_PASSWORD。"
                     )
                     return
@@ -718,7 +751,7 @@ def main():
                     sb.save_screenshot("login_fail.png")
                 except Exception:
                     pass
-                tg_send("🇫🇷 Pella 续期通知\n❌ 续期失败：" + reason + "。")
+                tg_send("🇺🇸 Pella 续期通知\n❌ 续期失败：" + reason + "。")
                 return
 
             expiry0 = st.get("expiry", "")
@@ -737,7 +770,7 @@ def main():
                 log("[2/4] 没有可领链接，直接看时间")
                 log("[4/4] 结束")
                 tg_send(
-                    "🇫🇷 Pella 续期通知\nℹ️ 今天没有 cuty 链接可刷（已领过 / 只剩其它短链，跳过）\n"
+                    "🇺🇸 Pella 续期通知\nℹ️ 今天没有 cuty 链接可刷（已领过 / 只剩其它短链，跳过）\n"
                     f"⏱ 到期(UTC)：{expiry0}（{human_left(expiry0)}）\n"
                     f"🖥️ 服务器状态：{st.get('status')}"
                 )
@@ -746,14 +779,27 @@ def main():
             # 冷却：从 last_renew_update 起算 24 小时
             left = cooldown_left(st)
             if left > 0:
-                log(f"[2/4] 还在冷却，还有 {fmt_duration(left)}（上次续期 {st.get('last_renew_update')}）")
-                tg_send(
-                    "🇫🇷 Pella 续期通知\n🕒 还在冷却（上次续期起 24 小时），这轮不刷\n"
-                    f"⏱ 到期(UTC)：{expiry0}（{human_left(expiry0)}）\n"
-                    f"🔁 上次续期：{st.get('last_renew_update')}（还剩 {fmt_duration(left)} 解冻）\n"
-                    f"🖥️ 服务器状态：{st.get('status')}"
-                )
-                return
+                # 冷却马上结束就等它解冻再续：到期点和解冻点是同一个点，不等的话
+                # 这次 run 只能放弃，服务器要空等到下一次 run 才会被续上。
+                if left <= COOLDOWN_WAIT_MAX:
+                    log(f"[2/4] 冷却只剩 {fmt_duration(left)}，等解冻后接着续")
+                    if wait_cooldown(sb, st, left):
+                        st = refresh(sb, 60) or st
+                        expiry0 = st.get("expiry", expiry0)
+                        left = cooldown_left(st)
+                        log(
+                            f"      解冻后：到期(UTC) {expiry0} | {human_left(expiry0)}"
+                            f"，冷却剩余 {fmt_duration(left)}"
+                        )
+                if left > 0:
+                    log(f"[2/4] 还在冷却，还有 {fmt_duration(left)}（上次续期 {st.get('last_renew_update')}）")
+                    tg_send(
+                        "🇺🇸 Pella 续期通知\n🕒 还在冷却（上次续期起 24 小时），这轮不刷\n"
+                        f"⏱ 到期(UTC)：{expiry0}（{human_left(expiry0)}）\n"
+                        f"🔁 上次续期：{st.get('last_renew_update')}（还剩 {fmt_duration(left)} 解冻）\n"
+                        f"🖥️ 服务器状态：{st.get('status')}"
+                    )
+                    return
 
             # 服务器没在跑（offline 等）就先点 START 拉起来，并轮询等它真的 running
             if (st.get("status") or "").lower() != "running":
@@ -802,7 +848,7 @@ def main():
             log("[4/4] 发通知")
             if added:
                 msg = (
-                    "🇫🇷 Pella 续期通知\n"
+                    "🇺🇸 Pella 续期通知\n"
                     f"✅ 续期成功：{claimed} 条链接\n"
                     f"⏱ 到期(UTC)：{expiry0} → {expiry1}\n"
                     f"⏳ 现在 {human_left(expiry1)}\n"
@@ -811,7 +857,7 @@ def main():
                 )
             else:
                 msg = (
-                    "🇫🇷 Pella 续期通知\n"
+                    "🇺🇸 Pella 续期通知\n"
                     "⚠️ 没续上：到期时间没变\n"
                     f"cuty 链接 {len(cuty_links)} 条，成功 {claimed} 条\n"
                     f"⏱ 到期(UTC)：{expiry1 or expiry0}（{human_left(expiry1 or expiry0)}）\n"
