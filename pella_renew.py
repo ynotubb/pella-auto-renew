@@ -340,12 +340,37 @@ def click_by_text(sb, label):
         return False
 
 
+START_JS = """
+var els = document.querySelectorAll('button, a, [role=button], input[type=button], input[type=submit]');
+for (var i = 0; i < els.length; i++) {
+    var t = ((els[i].textContent || '') + ' ' + (els[i].getAttribute('aria-label') || '')
+             + ' ' + (els[i].value || '')).replace(/\\s+/g, ' ').trim().toLowerCase();
+    if (/^start\\b/.test(t)) {
+        els[i].scrollIntoView({block: 'center'});
+        els[i].click();
+        return true;
+    }
+}
+return false;
+"""
+
+
 def click_start(sb):
-    if not click_by_text(sb, "START"):
+    """点 START 把 offline 的服务器拉起来。
+
+    按钮文案不一定是精确的 "START"（可能是 Start server / Start now，或只有
+    aria-label），所以按「以 start 开头」匹配，别只认精确等于。
+    """
+    try:
+        hit = sb.driver.execute_script(START_JS)
+    except Exception as e:
+        log("      找 START 按钮异常:", str(e)[:120])
+        return False
+    if not hit:
         log("      页面上没有 START 按钮")
         return False
-    log("      已点 START，等 15 秒")
-    sb.sleep(15)
+    log("      已点 START，等它起来...")
+    sb.sleep(3)
     return True
 
 
@@ -730,15 +755,26 @@ def main():
                 )
                 return
 
-            # 服务器没在跑就先拉起来
+            # 服务器没在跑（offline 等）就先点 START 拉起来，并轮询等它真的 running
             if (st.get("status") or "").lower() != "running":
-                log("      状态不是 running，先点 START")
+                log(f"      状态 {st.get('status')}，先点 START 拉起来")
                 if click_start(sb):
-                    st2 = refresh(sb, 60)
-                    if st2:
-                        st = st2
-                        expiry0 = st.get("expiry", expiry0)
-                    log(f"      起来后: {st.get('status')} | 到期(UTC): {expiry0} | {human_left(expiry0)}")
+                    up = False
+                    deadline = time.time() + 90
+                    while time.time() < deadline:
+                        sb.sleep(10)
+                        st2 = refresh(sb, 60)
+                        if st2 and (st2.get("status") or "").lower() == "running":
+                            st, expiry0 = st2, st2.get("expiry", expiry0)
+                            up = True
+                            break
+                        log(f"      还没起来（{(st2 or {}).get('status') or '读不到'}），继续等")
+                    if up:
+                        log(f"      已起来: running | 到期(UTC): {expiry0} | {human_left(expiry0)}")
+                    else:
+                        log("      等了 90 秒还没起来，继续走续期流程")
+                else:
+                    log("      没点到 START，跳过拉起")
 
             log("[2/4] 开始刷 cuty 门禁")
             claimed = 0
