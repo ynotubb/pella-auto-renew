@@ -133,8 +133,11 @@ def human_left(s):
 
 
 def cooldown_left(st):
-    """续期按钮 24h 冷却，从 last_renew_update 起算。
-    别看页面锚点灰不灰——服务器过期/停机时锚点也是灰的，那个不准。"""
+    """（已不再用作闸门，仅保留给日志/排查参考）续期按钮 24h 冷却，从 last_renew_update 起算。
+
+    实测 pella 前端按钮的 disabled 只看「更新中 || 已领」，并没有这个时间闸门，
+    所以主流程不再拿它挡续期。
+    """
     lru = (st or {}).get("last_renew_update")
     if not lru:
         return 0
@@ -143,41 +146,6 @@ def cooldown_left(st):
     except Exception:
         return 0
     return max(0.0, (end - dt.datetime.now(UTC)).total_seconds())
-
-
-# 冷却只剩这么多时，等它解冻再续，而不是直接放弃这一轮。
-# 到期点和解冻点是同一个点（到期 = 续期时刻 + 24h，冷却也是），不等的话这次 run
-# 只能放弃，服务器要空等到下一次 run 才会被续上。
-# 阈值给 60 分钟：实测 GitHub 的 cron 会比名义时间提前约 36 分钟触发，
-# 阈值小于这个提前量就会刚好错过解冻点。
-COOLDOWN_WAIT_MAX = 60 * 60
-
-
-def wait_cooldown(sb, st, seconds):
-    """等冷却解冻（last_renew_update + 24h），最多等 seconds 秒。返回是否等到。
-
-    分片睡（每次最多 4 分钟），避免一次睡太久、也方便日志看出来在等。
-    """
-    lru = (st or {}).get("last_renew_update")
-    if not lru:
-        return False
-    try:
-        release = parse_expiry(lru) + dt.timedelta(hours=24)
-    except Exception:
-        return False
-    end = time.time() + seconds
-    while True:
-        now_dt = dt.datetime.now(UTC)
-        if release <= now_dt:
-            return True
-        remain = end - time.time()
-        if remain <= 0:
-            break
-        left = (release - now_dt).total_seconds()
-        sb.sleep(min(max(left, 1.0), 240.0, remain))
-    # 睡满预算后再确认一次：最后一段 sleep 可能正好睡到解冻点，
-    # 不能因为循环按预算退出就直接判「没等到」。
-    return release <= dt.datetime.now(UTC)
 
 
 # ---------------------------------------------------------------- 浏览器里的小工具
@@ -778,30 +746,13 @@ def main():
                 )
                 return
 
-            # 冷却：从 last_renew_update 起算 24 小时
-            left = cooldown_left(st)
-            if left > 0:
-                # 冷却马上结束就等它解冻再续：到期点和解冻点是同一个点，不等的话
-                # 这次 run 只能放弃，服务器要空等到下一次 run 才会被续上。
-                if left <= COOLDOWN_WAIT_MAX:
-                    log(f"[2/4] 冷却只剩 {fmt_duration(left)}，等解冻后接着续")
-                    if wait_cooldown(sb, st, left):
-                        st = refresh(sb, 60) or st
-                        expiry0 = st.get("expiry", expiry0)
-                        left = cooldown_left(st)
-                        log(
-                            f"      解冻后：到期(UTC) {expiry0} | {human_left(expiry0)}"
-                            f"，冷却剩余 {fmt_duration(left)}"
-                        )
-                if left > 0:
-                    log(f"[2/4] 还在冷却，还有 {fmt_duration(left)}（上次续期 {st.get('last_renew_update')}）")
-                    tg_send(
-                        "🇫🇷 Pella 续期通知\n🕒 还在冷却（上次续期起 24 小时），这轮不刷\n"
-                        f"⏱ 到期(UTC)：{expiry0}（{human_left(expiry0)}）\n"
-                        f"🔁 上次续期：{st.get('last_renew_update')}（还剩 {fmt_duration(left)} 解冻）\n"
-                        f"🖥️ 服务器状态：{st.get('status')}"
-                    )
-                    return
+            # 可刷判据跟产品自己的 UI 对齐：pella 前端按钮的 disabled 只看
+            # 「更新中 || 已领」（见 2851 chunk 里的 disabled:b||e.claimed），
+            # 并没有「上次续期 + 24h」这种时间闸门。所以只要有未领的 cuty 链接就
+            # 上去刷，让服务器自己说了算，不再自己发明冷却规则把该刷的挡掉。
+            if st.get("last_renew_update"):
+                log(f"[2/4] 上次续期 {st.get('last_renew_update')}（仅记录，不作闸门）")
+            log(f"[2/4] 有 {len(cuty_links)} 条未领 cuty 链接，开刷")
 
             # 服务器没在跑（offline 等）就先点 START 拉起来，并轮询等它真的 running
             if (st.get("status") or "").lower() != "running":
