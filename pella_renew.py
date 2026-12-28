@@ -103,6 +103,27 @@ def is_cuty(link):
     return host.endswith("cuty.io") or host.endswith("cuttty.com")
 
 
+def classify_links(st):
+    """把 /server/detailed 里的 renew_links 拆成（全量, 未领, cuty, 非cuty）。"""
+    all_links = (st or {}).get("renew_links") or []
+    unclaimed = [l for l in all_links if not l.get("claimed")]
+    cuty = [l for l in unclaimed if is_cuty(l.get("link"))]
+    skipped = [l for l in unclaimed if not is_cuty(l.get("link"))]
+    return all_links, unclaimed, cuty, skipped
+
+
+def log_links(tag, all_links, unclaimed, cuty, skipped):
+    """把链接情况打全（含 claimed 状态），方便和网站页面上看到的对上。"""
+    log(f"      {tag}renew_links 共 {len(all_links)} 条（全量，含已领）:")
+    for l in all_links:
+        log(f"        {l.get('reward')}h  claimed={l.get('claimed')}  {l.get('link')}")
+    log(f"      {tag}可领链接 {len(unclaimed)} 条（只刷 cuty，{len(cuty)} 条）:")
+    for l in cuty:
+        log(f"        {l.get('reward')}h  {l.get('link')}")
+    for l in skipped:
+        log(f"        [跳过] {l.get('reward')}h  {l.get('link')}")
+
+
 def parse_expiry(s):
     return dt.datetime.strptime((s or "").strip(), TIME_FMT).replace(tzinfo=UTC)
 
@@ -717,6 +738,10 @@ def main():
                     log("      cookie 写入失败:", r)
             log("[1/4] 打开服务器页", SERVER_URL)
             sb.driver.get(SERVER_URL)
+            # 服务器页一加载会自己 POST /server/renew/update 同步续期链接，这一步会把
+            # 链接轮换、刷新 last_renew_update。等它同步完再读，否则读到的可能是轮换
+            # 前的旧链接（实测：脚本读到链接的下一秒就轮换了，cuty 链接正好没被识别到）。
+            sb.sleep(6)
             st = get_detailed(sb, 60)
             if not st:
                 reason = _cookie_reason(LAST_DETAILED_ERR)
@@ -729,28 +754,33 @@ def main():
                 return
 
             expiry0 = st.get("expiry", "")
-            all_links = st.get("renew_links") or []
-            links = [l for l in all_links if not l.get("claimed")]
-            cuty_links = [l for l in links if is_cuty(l.get("link"))]
-            skipped = [l for l in links if not is_cuty(l.get("link"))]
+            all_links, links, cuty_links, skipped = classify_links(st)
             log(f"      状态: {st.get('status')} | 到期(UTC): {expiry0} | {human_left(expiry0)}")
             log(f"      last_renew_update: {st.get('last_renew_update')}")
-            # 全量打出来（含 claimed），方便和网站页面上看到的对上：
-            # 网站看到有链接、脚本却说没有，多半是 claimed 状态不一致。
-            log(f"      renew_links 共 {len(all_links)} 条（全量，含已领）:")
-            for l in all_links:
-                log(f"        {l.get('reward')}h  claimed={l.get('claimed')}  {l.get('link')}")
-            log(f"      可领链接 {len(links)} 条（只刷 cuty，{len(cuty_links)} 条）:")
-            for l in cuty_links:
-                log(f"        {l.get('reward')}h  {l.get('link')}")
-            for l in skipped:
-                log(f"        [跳过] {l.get('reward')}h  {l.get('link')}")
+            log_links("", all_links, links, cuty_links, skipped)
+
+            if not cuty_links:
+                # 第一次读到的可能是轮换前的旧链接：服务器页自己的 renew/update 同步
+                # 随时会把链接换掉（实测脚本读到链接的下一秒就轮换了）。等一会儿重读，
+                # 别因为读到旧链接就断定没有。
+                for attempt in (1, 2):
+                    log(f"[2/4] 没读到未领 cuty 链接，等 90 秒重读（第 {attempt} 次，等页面把链接轮换完）...")
+                    sb.sleep(90)
+                    st = get_detailed(sb, 60) or st
+                    expiry0 = st.get("expiry", expiry0)
+                    all_links, links, cuty_links, skipped = classify_links(st)
+                    log(f"      重读后：状态 {st.get('status')} | 到期(UTC) {expiry0} | {human_left(expiry0)}")
+                    log(f"      重读后 last_renew_update: {st.get('last_renew_update')}")
+                    log_links("重读后 ", all_links, links, cuty_links, skipped)
+                    if cuty_links:
+                        break
 
             if not cuty_links:
                 log("[2/4] 没有可领链接，直接看时间")
                 log("[4/4] 结束")
                 tg_send(
-                    "🇫🇷 Pella 续期通知\nℹ️ 今天没有 cuty 链接可刷（已领过 / 只剩其它短链，跳过）\n"
+                    "🇫🇷 Pella 续期通知\nℹ️ 没有可领的 cuty 链接（已领过 / 只剩其它短链，跳过；"
+                    "已等页面同步并重读 2 次）\n"
                     f"⏱ 到期(UTC)：{expiry0}（{human_left(expiry0)}）\n"
                     f"🖥️ 服务器状态：{st.get('status')}"
                 )
