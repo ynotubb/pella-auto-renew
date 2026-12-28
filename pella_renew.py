@@ -729,11 +729,17 @@ def main():
                 return
 
             expiry0 = st.get("expiry", "")
-            links = [l for l in (st.get("renew_links") or []) if not l.get("claimed")]
+            all_links = st.get("renew_links") or []
+            links = [l for l in all_links if not l.get("claimed")]
             cuty_links = [l for l in links if is_cuty(l.get("link"))]
             skipped = [l for l in links if not is_cuty(l.get("link"))]
             log(f"      状态: {st.get('status')} | 到期(UTC): {expiry0} | {human_left(expiry0)}")
             log(f"      last_renew_update: {st.get('last_renew_update')}")
+            # 全量打出来（含 claimed），方便和网站页面上看到的对上：
+            # 网站看到有链接、脚本却说没有，多半是 claimed 状态不一致。
+            log(f"      renew_links 共 {len(all_links)} 条（全量，含已领）:")
+            for l in all_links:
+                log(f"        {l.get('reward')}h  claimed={l.get('claimed')}  {l.get('link')}")
             log(f"      可领链接 {len(links)} 条（只刷 cuty，{len(cuty_links)} 条）:")
             for l in cuty_links:
                 log(f"        {l.get('reward')}h  {l.get('link')}")
