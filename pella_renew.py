@@ -227,7 +227,11 @@ def _cookie_reason(msg):
     if "no_clerk" in msg:
         return "页面里没加载到 Clerk 脚本，无法取会话"
     if "sessions=0" in msg:
-        return "__client token 有效，但这个客户端上没有挂任何会话（会话被清掉/过期了），需要在 pella 上重新登录后再导出 __client"
+        return (
+            "__client token 有效，但这个客户端上没有挂任何会话（会话被清掉/过期了）。"
+            "治本：仓库 Secrets 里配 PELLA_EMAIL + PELLA_PASSWORD 走邮箱密码登录，脚本自己登录、不再依赖 cookie；"
+            "或在 pella 上重新登录后重新导出 __client（但还会再过期）"
+        )
     if "no_session" in msg and "sessions=" in msg:
         return "客户端上挂着会话，但页面没绑上（多半缺 __session），需要连 __session 一起导出"
     if "no_session" in msg:
