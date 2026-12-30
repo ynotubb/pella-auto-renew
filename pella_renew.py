@@ -40,10 +40,12 @@ PELLA_EMAIL = os.environ.get("PELLA_EMAIL", "").strip()
 PELLA_PASSWORD = os.environ.get("PELLA_PASSWORD", "")
 
 LOGIN_URL = "https://www.pella.app/login"
-EMAIL_SEL = "input[name=identifier]"
+# 选择器同时兼容两种形态：旧版 Clerk Hosted UI（name=identifier + .cl-formButtonPrimary）、
+# 新版原生表单（name=email + type=submit 的 "Log in" 按钮）。实测 2026-12-30 是新版。
+EMAIL_SEL = "input[name=identifier], input[name=email]"
 PWD_SEL = "input[name=password]"
-PRIMARY_SEL = ".cl-formButtonPrimary"          # Clerk Hosted UI 的提交按钮（Continue）
-ERROR_SEL = '[data-testid="form-feedback-error"]'
+PRIMARY_SEL = ".cl-formButtonPrimary, button[type=submit]"  # Clerk 提交按钮 / 新版 "Log in"
+ERROR_SEL = '[data-testid="form-feedback-error"], [role="alert"]'
 
 TIME_FMT = "%H:%M:%S %d/%m/%Y"
 UTC = dt.timezone.utc
@@ -634,11 +636,12 @@ def _click_primary(sb):
 
 
 def login_by_email(sb):
-    """邮箱+密码登录 pella（Clerk Hosted UI）。成功返回 True。
+    """邮箱+密码登录 pella。成功返回 True。
 
-    表单实测（2026-12-24）：/login 上有 input[name=identifier]（邮箱）和
-    input[name=password]（密码），提交按钮是 .cl-formButtonPrimary。
-    报错文案在 [data-testid="form-feedback-error"]。
+    表单结构实测：2026-12-24 是 Clerk Hosted UI（input[name=identifier] +
+    .cl-formButtonPrimary）；2026-12-30 已换成原生表单（input[name=email] +
+    type=submit 的 "Log in" 按钮）。选择器用逗号同时兼容两种，密码框两种都一样。
+    报错文案旧版在 [data-testid="form-feedback-error"]，新版在 [role=alert]。
     """
     log("[1/4] 邮箱密码登录", LOGIN_URL)
     if not open_url(sb, LOGIN_URL, tries=3, wait_sel=EMAIL_SEL, wait_s=20):
