@@ -724,6 +724,24 @@ def main():
         sb_kwargs["proxy"] = PROXY_URL
 
     with SB(**sb_kwargs) as sb:
+        # UA 版本修正：SeleniumBase UC 默认发出的 UA 是 Chrome/x.0.0.0（版本被截断，
+        # 是自动化的典型特征，Turnstile/Cloudflare 会据此扣分）。按浏览器真实版本
+        # 覆盖成完整版本。注意：启动参数 --user-agent 会被 UC 模式改回去（实测无效），
+        # 必须用 CDP 的 Network.setUserAgentOverride。
+        try:
+            _ver = (sb.driver.capabilities or {}).get("browserVersion") or ""
+            if _ver:
+                _ua = (
+                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
+                    " (KHTML, like Gecko) Chrome/%s Safari/537.36" % _ver
+                )
+                sb.driver.execute_cdp_cmd(
+                    "Network.setUserAgentOverride",
+                    {"userAgent": _ua, "platform": "Win32"},
+                )
+                log(f"[0/4] UA 已按真实版本覆盖: Chrome/{_ver}")
+        except Exception as e:
+            log("      UA 覆盖失败（忽略）:", str(e)[:120])
         try:
             if use_email:
                 if not login_by_email(sb):
