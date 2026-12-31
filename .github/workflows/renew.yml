@@ -4,7 +4,12 @@ on:
   schedule:
     # 一天四次（UTC 00:00 / 06:00 / 12:00 / 18:00，北京 08:00 / 14:00 / 20:00 / 02:00）。
     - cron: '0 0,6,12,18 * * *'
-  workflow_dispatch: # 允许手动触发
+  workflow_dispatch:
+    inputs:
+      direct:
+        description: "直连跑一轮（忽略 NODE_LINK 代理，排查节点是否断流）"
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -51,6 +56,7 @@ jobs:
           TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
           SERVER_ID: ${{ secrets.SERVER_ID }}
           NODE_LINK: ${{ secrets.NODE_LINK }}
+          FORCE_DIRECT: ${{ github.event.inputs.direct == true && '1' || '' }}
         run: |
           xvfb-run -a -s "-screen 0 1280x800x24" python renew_run.py --once
 

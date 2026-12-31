@@ -535,6 +535,9 @@ def browser_gate_cutty(ctx, start_url, reward=24, timeout_s=300):
     except Exception as e:
         log("    [cuty] 首次打开异常（继续轮询）:", str(e)[:120])
 
+    last_goto_retry = t0
+    goto_retries = 0
+
     try:
         while time.time() - t0 < timeout_s:
             pages = [p for p in ctx.pages if not p.is_closed()]
@@ -643,6 +646,17 @@ def browser_gate_cutty(ctx, start_url, reward=24, timeout_s=300):
                     pass
 
             if not ref:
+                # 首次/中途导航被节点断流（ERR_CONNECTION_CLOSED 等）停在错误页，20s 没出按钮就重开
+                now3 = time.time()
+                if now3 - last_goto_retry > 20 and goto_retries < 4:
+                    goto_retries += 1
+                    last_goto_retry = now3
+                    log(f"    [cuty] 页面无门禁按钮（可能导航被断流），重开起始链接（第 {goto_retries} 次）")
+                    try:
+                        page.bring_to_front()
+                        page.goto(start_url, wait_until="domcontentloaded", timeout=45000)
+                    except Exception as e:
+                        log("    [cuty] 重开仍失败:", str(e)[:100])
                 page.wait_for_timeout(1000)
                 continue
 
@@ -684,73 +698,67 @@ def browser_gate_cutty(ctx, start_url, reward=24, timeout_s=300):
                             log("    [cuty] 读取 iframe 列表异常:", str(e)[:80])
 
                     if (not has_ts_iframe and now2 - ts_stage_since > 25 and captcha_reloads < 5) or (
-                        ts_clicks >= 4 and now2 - ts_stage_since > 60 and captcha_reloads < 3
+                        now2 - ts_stage_since > 75 and captcha_reloads < 3
                     ):
                         captcha_reloads += 1
-                        why = "iframe 未挂载" if not has_ts_iframe else f"点 {ts_clicks} 次无 token"
+                        why = "iframe 未挂载" if not has_ts_iframe else f"{int(now2 - ts_stage_since)} 秒未出 token"
                         log(f"    [cuty] {why}，刷新页面换新验证会话（第 {captcha_reloads} 次）")
                         try:
                             page.reload(wait_until="domcontentloaded", timeout=45000)
                         except Exception as e:
                             log("    [cuty] reload 异常:", str(e)[:80])
-                        last_ts_click = 0.0
+                        last_ts_click = time.time()
                         ts_clicks = 0
                         ts_stage_since = time.time()
                         page.wait_for_timeout(4000)
                         continue
 
-                    if ts_clicks < 14 and (now - last_ts_click) >= 8:
+                    if ts_clicks < 20 and (now - last_ts_click) >= 8:
+                        # 先把节流时间更新为当前，任何点击异常都不会造成紧接着连点
+                        last_ts_click = now
                         try:
                             # 关掉弹出的广告标签（保留当前门禁页 page），并把门禁页提到前台抢回焦点
                             for other in list(ctx.pages):
                                 try:
                                     if (other is not page and not other.is_closed()
                                             and other is not ctx.pages[0]
-                                            and "pella.app/renew/" not in (other.url or "")):
-                                        # 只关非服务器页的广告页（服务器页 URL 在首次 main 之外无 pella.app/server）
-                                        if "www.pella.app/server/" not in (other.url or ""):
-                                            other.close()
+                                            and "pella.app/renew/" not in (other.url or "")
+                                            and "www.pella.app/server/" not in (other.url or "")):
+                                        other.close()
                                 except Exception:
                                     pass
                             page.bring_to_front()
-                            page.wait_for_timeout(300)
+                            page.wait_for_timeout(200)
 
-                            # 1) 优先 Cloudflare Turnstile 专属 iframe
+                            box = None
+                            src_host = ""
                             els = page.query_selector_all('iframe[src*="challenges.cloudflare.com"]')
-                            box, el_hit, src_host = None, None, ""
                             for el in els:
                                 b0 = el.bounding_box()
                                 if b0 and b0["width"] > 20 and b0["height"] > 20:
-                                    box, el_hit, src_host = b0, el, "challenges.cloudflare.com"
+                                    box, src_host = b0, "challenges.cloudflare.com"
                                     break
-                            # 2) 兜底：挑尺寸符合 Turnstile 卡片（约 300x65）的可见 iframe
                             if not box:
                                 for el in page.query_selector_all("iframe"):
                                     b0 = el.bounding_box()
                                     if b0 and 180 <= b0["width"] <= 420 and 45 <= b0["height"] <= 110:
-                                        box, el_hit = b0, el
+                                        box = b0
                                         try:
                                             src_host = (el.get_attribute("src") or "")[:40]
                                         except Exception:
                                             src_host = ""
                                         break
-                            if box and el_hit is not None:
-                                if ts_clicks % 2 == 0:
-                                    # 偶数次：element_handle.click(position=...)（自动滚动定位）
-                                    el_hit.click(position={"x": 22, "y": box["height"] / 2}, timeout=3000, delay=90)
-                                    way = "el.click"
-                                else:
-                                    # 奇数次：原生鼠标轨迹移动 + 点击
-                                    cx = box["x"] + 22
-                                    cy = box["y"] + box["height"] / 2
-                                    page.mouse.move(cx - 12, cy - 6, steps=4)
-                                    page.mouse.move(cx, cy, steps=5)
-                                    page.mouse.click(cx, cy, delay=90)
-                                    way = f"mouse({cx:.0f},{cy:.0f})"
+                            if box:
+                                # 纯鼠标坐标点击（带轻微偏移，避免固定像素重复），不会被 actionability 卡 3s
+                                import random as _rnd
+                                cx = box["x"] + 22 + _rnd.uniform(-2, 2)
+                                cy = box["y"] + box["height"] / 2 + _rnd.uniform(-1, 1)
+                                page.mouse.move(cx - 10, cy - 5, steps=3)
+                                page.mouse.move(cx, cy, steps=4)
+                                page.mouse.click(cx, cy, delay=80)
                                 ts_clicks += 1
-                                last_ts_click = time.time()
-                                log(f"    [cuty] 点 Turnstile 勾选框（第 {ts_clicks} 次，{way}）"
-                                    f" iframe={src_host} box=({box['x']:.0f},{box['y']:.0f},{box['width']:.0f}x{box['height']:.0f})")
+                                log(f"    [cuty] 点 Turnstile 勾选框（第 {ts_clicks} 次）"
+                                    f" iframe={src_host} box=({box['x']:.0f},{box['y']:.0f},{box['width']:.0f}x{box['height']:.0f}) click=({cx:.0f},{cy:.0f})")
                         except Exception as e:
                             log("    [cuty] Turnstile 点击异常:", str(e)[:80])
                 page.wait_for_timeout(1500)

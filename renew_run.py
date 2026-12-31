@@ -7,6 +7,7 @@
      面板 HTTP 与 Patchright 浏览器共用该出口；起不来直接报错退出（exit 1），不偷偷直连；
   4. 退出码透传：0 正常 / 1 续期失败 / 2 缺凭据 / 3 登录态失效。
 """
+import contextlib
 import os
 import pathlib
 import sys
@@ -39,7 +40,12 @@ from singbox_local import SingboxProxy  # noqa: E402
 
 rc = 1
 try:
-    with SingboxProxy.from_env():
+    if os.environ.get("FORCE_DIRECT") == "1":
+        print("[proxy] FORCE_DIRECT=1：本轮直连，不起 sing-box", flush=True)
+        proxy_cm = contextlib.nullcontext()
+    else:
+        proxy_cm = SingboxProxy.from_env()
+    with proxy_cm:
         rc = pella_renew.main()
 except RuntimeError as e:
     print(f"运行失败（不偷偷直连）：{e}", flush=True)
