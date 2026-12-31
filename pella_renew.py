@@ -450,6 +450,7 @@ def gate(sb, link, reward, deadline_s=420):
 
     clicks = 0
     captcha_clicks = 0
+    last_captcha_click = 0.0   # 上次点验证码框的时间，用来强制留出求解间隔
     renav = 0          # 被广告跳走后重开门禁链接的次数
     stuck_polls = 0    # 连续多少轮页面上没有提交按钮
     end = time.time() + deadline_s
@@ -476,15 +477,23 @@ def gate(sb, link, reward, deadline_s=420):
             continue
         stuck_polls = 0
         if st["disabled"]:
-            # 锁着：captcha 页用 UC 的 GUI 点验证码框（真实鼠标）
-            if st["ref"] == "captcha" and captcha_clicks < 12:
-                try:
-                    sb.uc_gui_click_captcha()
-                    captcha_clicks += 1
-                    log("    点了验证码框")
-                except Exception as e:
-                    log("    uc_gui_click_captcha 异常:", str(e)[:120])
-            sb.sleep(2)
+            # 锁着：captcha 页用 UC 的 GUI 点验证码框（真实鼠标）。
+            # 关键：点完必须给 Turnstile 留求解时间（几秒到几十秒），这期间再点
+            # 会把它反复重置，反而永远过不去（实测连点 11 次、1 分钟原地打转）。
+            # 所以最多点 5 次，且两次点击之间至少隔 30 秒；间隔内只等不点。
+            if st["ref"] == "captcha" and captcha_clicks < 5:
+                now = time.time()
+                if captcha_clicks == 0 or (now - last_captcha_click) >= 30:
+                    try:
+                        sb.uc_gui_click_captcha()
+                        captcha_clicks += 1
+                        last_captcha_click = now
+                        log(f"    点了验证码框（第 {captcha_clicks} 次，等它求解）")
+                    except Exception as e:
+                        log("    uc_gui_click_captcha 异常:", str(e)[:120])
+                else:
+                    log("    等 Turnstile 求解中（不连点）")
+            sb.sleep(3)
             continue
 
         clicks += 1
