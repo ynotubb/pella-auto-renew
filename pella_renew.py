@@ -503,8 +503,30 @@ def browser_gate_cutty(ctx, start_url, reward=24, timeout_s=300):
     """
     log(f"    [cuty] Patchright 开原生门禁：{start_url}")
     pg = ctx.new_page()
+    # 记录 Turnstile / cuttty 关键请求失败原因，用于判断节点链路是否间歇性断流
+    rf_state = {"n": 0}
+
+    def _on_req_fail(req):
+        try:
+            u = req.url or ""
+            if any(h in u for h in ("challenges.cloudflare.com", "cuttty.com", "turnstile")):
+                rf_state["n"] += 1
+                if rf_state["n"] <= 15 or "challenges.cloudflare.com" in u:
+                    pu = urllib.parse.urlsplit(u)
+                    log(f"    [cuty][reqfail] {pu.netloc}{pu.path[:50]} -> {req.failure}")
+        except Exception:
+            pass
+
+    try:
+        pg.on("requestfailed", _on_req_fail)
+    except Exception:
+        pass
+
     last_ts_click = 0.0
     ts_clicks = 0
+    ts_stage_since = time.time()
+    captcha_reloads = 0
+    last_box_diag = 0.0
     last_stage = ""
     attempts = 0
     t0 = time.time()
@@ -602,6 +624,9 @@ def browser_gate_cutty(ctx, start_url, reward=24, timeout_s=300):
             if stage != last_stage:
                 last_stage = stage
                 attempts = 0
+                if ref == "captcha":
+                    ts_stage_since = time.time()
+                    ts_clicks = 0
             now = time.time()
             if int(now - t0) % 10 < 2:
                 pu = urllib.parse.urlsplit(u)
@@ -624,6 +649,56 @@ def browser_gate_cutty(ctx, start_url, reward=24, timeout_s=300):
             # 等 ladder 解锁；Turnstile 未出 token 时精准点它的 iframe 勾选框（绝不误点广告 iframe）
             if info["disabled"] or (ref == "captcha" and info["token"] < 50):
                 if ref == "captcha" and info["token"] < 50:
+                    now2 = time.time()
+                    try:
+                        body_txt = page.evaluate("() => (document.body.innerText || '').slice(0, 2000)")
+                    except Exception:
+                        body_txt = ""
+
+                    # A) 页面明确报「The CAPTCHA couldn't load」：必须重新加载页面重试
+                    if "couldn't load" in body_txt.lower() and captcha_reloads < 5:
+                        captcha_reloads += 1
+                        log(f"    [cuty] 页面报 CAPTCHA couldn't load，重新加载页面（第 {captcha_reloads} 次）")
+                        try:
+                            page.reload(wait_until="domcontentloaded", timeout=45000)
+                        except Exception as e:
+                            log("    [cuty] reload 异常:", str(e)[:80])
+                        last_ts_click = 0.0
+                        ts_stage_since = time.time()
+                        page.wait_for_timeout(4000)
+                        continue
+
+                    # B) Turnstile iframe 不存在 / box 取不到：打诊断日志，25s 仍没挂载则刷新
+                    has_ts_iframe = False
+                    try:
+                        has_ts_iframe = len(page.query_selector_all('iframe[src*="challenges.cloudflare.com"]')) > 0
+                    except Exception:
+                        pass
+
+                    if not has_ts_iframe and now2 - last_box_diag >= 15:
+                        last_box_diag = now2
+                        try:
+                            ifr = page.evaluate("() => [...document.querySelectorAll('iframe')].map(f => ((f.src||'').slice(0,60)) + ' ' + f.offsetWidth + 'x' + f.offsetHeight)")
+                            log(f"    [cuty] 未见 Turnstile iframe，当前页面 iframe 列表: {ifr}")
+                        except Exception as e:
+                            log("    [cuty] 读取 iframe 列表异常:", str(e)[:80])
+
+                    if (not has_ts_iframe and now2 - ts_stage_since > 25 and captcha_reloads < 5) or (
+                        ts_clicks >= 4 and now2 - ts_stage_since > 60 and captcha_reloads < 3
+                    ):
+                        captcha_reloads += 1
+                        why = "iframe 未挂载" if not has_ts_iframe else f"点 {ts_clicks} 次无 token"
+                        log(f"    [cuty] {why}，刷新页面换新验证会话（第 {captcha_reloads} 次）")
+                        try:
+                            page.reload(wait_until="domcontentloaded", timeout=45000)
+                        except Exception as e:
+                            log("    [cuty] reload 异常:", str(e)[:80])
+                        last_ts_click = 0.0
+                        ts_clicks = 0
+                        ts_stage_since = time.time()
+                        page.wait_for_timeout(4000)
+                        continue
+
                     if ts_clicks < 14 and (now - last_ts_click) >= 8:
                         try:
                             # 关掉弹出的广告标签（保留当前门禁页 page），并把门禁页提到前台抢回焦点
