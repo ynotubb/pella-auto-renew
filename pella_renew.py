@@ -612,21 +612,42 @@ def browser_gate_cutty(ctx, start_url, reward=24, timeout_s=300):
                 page.wait_for_timeout(1000)
                 continue
 
-            # 等 ladder 解锁；Turnstile 未出 token 时点 iframe 左侧勾选框坐标（不连点，留求解时间）
+            # 等 ladder 解锁；Turnstile 未出 token 时精准点它的 iframe 勾选框（绝不误点广告 iframe）
             if info["disabled"] or (ref == "captcha" and info["token"] < 50):
                 if ref == "captcha" and info["token"] < 50:
-                    if ts_clicks < 12 and (now - last_ts_click) >= 8:
+                    if ts_clicks < 14 and (now - last_ts_click) >= 8:
                         try:
-                            for el in page.query_selector_all("iframe"):
-                                box = el.bounding_box()
-                                if box and box["width"] > 20:
-                                    page.mouse.click(box["x"] + 30, box["y"] + box["height"] / 2, delay=80)
-                                    ts_clicks += 1
-                                    last_ts_click = time.time()
-                                    log(f"    [cuty] 点 Turnstile 勾选框（第 {ts_clicks} 次，间隔求解）")
+                            # 1) 优先 Cloudflare Turnstile 专属 iframe
+                            els = page.query_selector_all('iframe[src*="challenges.cloudflare.com"]')
+                            box, src_host = None, ""
+                            for el in els:
+                                b0 = el.bounding_box()
+                                if b0 and b0["width"] > 20 and b0["height"] > 20:
+                                    box = b0
+                                    src_host = "challenges.cloudflare.com"
                                     break
-                        except Exception:
-                            pass
+                            # 2) 兜底：挑尺寸符合 Turnstile 卡片（约 300x65）的可见 iframe
+                            if not box:
+                                for el in page.query_selector_all("iframe"):
+                                    b0 = el.bounding_box()
+                                    if b0 and 180 <= b0["width"] <= 420 and 45 <= b0["height"] <= 110:
+                                        box = b0
+                                        try:
+                                            src_host = (el.get_attribute("src") or "")[:40]
+                                        except Exception:
+                                            src_host = ""
+                                        break
+                            if box:
+                                cx = box["x"] + 22
+                                cy = box["y"] + box["height"] / 2
+                                page.mouse.move(cx, cy, steps=5)
+                                page.mouse.click(cx, cy, delay=90)
+                                ts_clicks += 1
+                                last_ts_click = time.time()
+                                log(f"    [cuty] 点 Turnstile 勾选框（第 {ts_clicks} 次）"
+                                    f" iframe={src_host} box=({box['x']:.0f},{box['y']:.0f},{box['width']:.0f}x{box['height']:.0f}) click=({cx:.0f},{cy:.0f})")
+                        except Exception as e:
+                            log("    [cuty] Turnstile 点击异常:", str(e)[:80])
                 page.wait_for_timeout(1500)
                 continue
 
