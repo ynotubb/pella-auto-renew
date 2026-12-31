@@ -209,6 +209,9 @@ def config_from_link(link, listen_port=1080):
     first_tag = cfg["outbounds"][0].get("tag") or "proxy"
     cfg["outbounds"][0]["tag"] = first_tag
     cfg["route"] = {"final": first_tag}
+    # 强制只解析 IPv4 记录：避免出口随机落到 Cloudflare WARP IPv6（Cloudflare 对 WARP 来源的验证请求会断连）
+    if "dns" not in cfg:
+        cfg["dns"] = {"strategy": "ipv4_only"}
     return cfg
 
 
