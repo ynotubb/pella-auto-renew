@@ -4,6 +4,7 @@ __pycache__/
 downloaded_files/
 fail_*.png
 login_fail.png
+.env
 sb.json
 sb.tgz
 sb.log

@@ -3,18 +3,21 @@ name: Pella Auto Renew
 on:
   schedule:
     # 一天四次（UTC 00:00 / 06:00 / 12:00 / 18:00，北京 08:00 / 14:00 / 20:00 / 02:00）。
-    # 四次是刻意的：到期 = 续期时刻 + 24h，调度按天重复时到期点会落在某个 run 时刻上，
-    # 配合脚本里「冷却快到就等它解冻再续」，能把停机压到分钟级。
-    # 续期按钮有 24h 冷却，冷却中的 run 最多等 30 分钟就退出。
     - cron: '0 0,6,12,18 * * *'
   workflow_dispatch: # 允许手动触发
+
+permissions:
+  contents: write
+  actions: write
+
+concurrency:
+  group: pella-auto-renew
+  cancel-in-progress: false
 
 jobs:
   renew-pella:
     runs-on: ubuntu-latest
-    permissions:
-      contents: write
-      actions: write
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v6
 
@@ -23,44 +26,23 @@ jobs:
         with:
           python-version: '3.12'
 
-      - name: 🛠️ 安装依赖
-        run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq xvfb scrot xdotool x11-utils
-          pip install seleniumbase
-          seleniumbase install chromedriver latest
-          python3 -c "import seleniumbase; print('seleniumbase', seleniumbase.__version__)"
+      - name: 🗂 缓存 Chromium 与 sing-box
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cache/ms-playwright
+            ~/.cache/pella-sb
+          key: pella-patchright-sb-${{ runner.os }}-1
 
-      - name: 🧦 起 sing-box 代理（NODE_LINK 没配就直连）
-        env:
-          NODE_LINK: ${{ secrets.NODE_LINK }}
+      - name: 🛠️ 安装 Patchright
         run: |
-          set -e
-          if [ -z "$NODE_LINK" ]; then echo "NODE_LINK 没配，直连跑"; exit 0; fi
-          echo "NODE_LINK 协议: ${NODE_LINK%%:*}"
-          V=$(curl -s --max-time 20 https://api.github.com/repos/SagerNet/sing-box/releases/latest | sed -n 's/.*"tag_name": *"v\([^"]*\)".*/\1/p' || true)
-          SB_VER=${V:-1.14.11}
-          echo "sing-box 版本: $SB_VER"
-          curl -sL --fail -o sb.tgz "https://github.com/SagerNet/sing-box/releases/download/v${SB_VER}/sing-box-${SB_VER}-linux-amd64.tar.gz"
-          tar xzf sb.tgz
-          SB_DIR="sing-box-${SB_VER}-linux-amd64"
-          [ -x "$SB_DIR/sing-box" ] || SB_DIR=$(find . -maxdepth 1 -type d -name 'sing-box-*' | head -1)
-          echo "sing-box 目录: $SB_DIR（整目录保留，不动里面的 .so）"
-          export LD_LIBRARY_PATH="$PWD/$SB_DIR:${LD_LIBRARY_PATH:-}"
-          "$SB_DIR/sing-box" version | head -3
-          python3 link_to_sb.py "$NODE_LINK" > sb.json
-          "$SB_DIR/sing-box" check -c sb.json
-          nohup "$SB_DIR/sing-box" run -c sb.json > sb.log 2>&1 &
-          sleep 4
-          IP=$(curl -s --max-time 20 --socks5-hostname 127.0.0.1:1080 https://api.ipify.org || true)
-          if [ -n "$IP" ]; then
-            echo "出口 IP: $IP"
-          else
-            echo "（代理没通）sing-box 日志："
-            tail -30 sb.log || true
-          fi
+          pip install patchright
+          python -m patchright install --with-deps chromium
+          python -c "import patchright; print('patchright ok')"
 
-      - name: 🚀 运行续期脚本
+      # 登录、读取、门禁、回读、回写 cookie/通知全在 renew_run.py 里；
+      # sing-box 也由 singbox_local.py 自动下载拉起（NODE_LINK 为空则直连）。
+      - name: 🚀 运行续期脚本（Patchright）
         env:
           PELLA_EMAIL: ${{ secrets.PELLA_EMAIL }}
           PELLA_PASSWORD: ${{ secrets.PELLA_PASSWORD }}
@@ -69,17 +51,14 @@ jobs:
           TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
           SERVER_ID: ${{ secrets.SERVER_ID }}
           NODE_LINK: ${{ secrets.NODE_LINK }}
-          PROXY_URL: socks5://127.0.0.1:1080
-        # 短链门禁（ladder + Turnstile）要真浏览器带界面跑，用 xvfb 提供显示
         run: |
-          if [ -z "$NODE_LINK" ]; then export PROXY_URL=""; fi
-          xvfb-run -a python3 pella_renew.py
+          xvfb-run -a -s "-screen 0 1280x800x24" python renew_run.py --once
 
       - name: 📷 上传失败截图
         if: failure()
         uses: actions/upload-artifact@v4
         with:
-          name: login-fail-screenshot
+          name: renew-fail-screenshots
           path: |
             login_fail.png
             fail_*.png
@@ -97,13 +76,9 @@ jobs:
             echo "No need to commit"
           else
             git commit -m "Update time $(TZ=Asia/Shanghai date +'%Y-%m-%d %H:%M:%S')"
-            # 推送当前分支，别写死 main：手动在别的分支上跑时 git push origin main 会报
-            # "src refspec main does not match any" 把整轮判成失败
             git push origin "HEAD:${GITHUB_REF_NAME}" || echo "推送失败，忽略"
           fi
       # 清理历史运行记录：只留本次运行，其余全删（不让记录堆积）。
-      # 本步骤跑在本次运行内部，本次的 conclusion 此刻仍是 in_progress，
-      # 但按 run id 删别的 run 没问题。
       - name: 🧹 清理历史运行记录
         if: always()
         env:
@@ -112,12 +87,8 @@ jobs:
           THIS_RUN: ${{ github.run_id }}
           THIS_PATH: ${{ github.workflow_ref }}
         run: |
-          # workflow_ref 形如 owner/repo/.github/workflows/renew.yml@refs/heads/main
           WF_PATH=$(printf '%s' "$THIS_PATH" | cut -d@ -f1 | sed 's#^[^/]*/[^/]*/##')
           echo "workflow 文件: $WF_PATH"
-          # 仓库级 runs 接口，不依赖 workflow id；结果自带 path 字段。
-          # 不要在 --jq 里用 --arg：gh 的 --jq 只收一个表达式，多传参数会整条报错，
-          # 结果 runs.tsv 变成空文件、清理步骤空转。路径过滤交给 awk。
           gh api "repos/$GH_REPO/actions/runs?per_page=100" \
             --jq '.workflow_runs[] | [.id, .conclusion, .created_at, .path] | @tsv' \
             | awk -F'\t' -v p="$WF_PATH" '$4 == p {print $1 "\t" $2 "\t" $3}' \
@@ -125,7 +96,6 @@ jobs:
           echo "本 workflow 运行记录共 $(wc -l < runs.tsv) 条"
           KEEP=" $THIS_RUN "
           echo "保留:$KEEP（其余全删）"
-          # </dev/null 必须加：gh 会读 stdin，不重定向就会把 runs.tsv 剩下的行吃掉
           while read -r RID CONC CREATED; do
             case "$KEEP" in *" $RID "*) continue ;; esac
             echo "删除 run $RID ($CONC, $CREATED)"

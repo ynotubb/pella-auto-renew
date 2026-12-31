@@ -1,119 +1,59 @@
-# pella-auto-renew
+# pella-auto-renew（Patchright 版）
 
-Pella.app 免费服务器自动续期：每天定时登录面板（邮箱密码，或回退用 cookie），
-把页面上的 cuty 短链广告门禁真走完，最后由 pella 续期页自己把时长加上。
+Pella.app 免费服务器自动续期：**Patchright** headed 浏览器走原生 cuty 24h 广告门禁，
+由 pella 续期页自己发续期请求，最后**回读 `/server/detailed` 对账**确认到期时间真的涨了。
+支持 `NODE_LINK` 填节点分享链接自动起本地 sing-box 作统一出口。
 
-## 用法
+架构与 [hostrix-patchright](https://github.com/guanxi660-crypto/hostrix-patchright) 一致：
 
-**1. 配登录凭据（二选一）**
+- `singbox_local.py`：自动找/下载 sing-box（默认 `1.14.10`，缓存在 `~/.cache/pella-sb`）、自动挑空闲端口、
+  `check` 校验、起本地 mixed 入站、实测出口 IP，把本地代理地址写进环境变量 `PELLA_LOCAL_PROXY_URL`。
+  浏览器走该出口；起不来直接报错退出（`exit 1`），不偷偷直连。
+- `renew_run.py`：入口包装。本地读 `.env`，GH 读环境变量；拉起/收尾 sing-box；透传退出码。
+- `pella_renew.py`：登录（邮箱密码优先，或 `__client` cookie）→ 读 `expiry` / `renew_links` →
+  Patchright 原生 cuty 门禁 → 回读对账 → RESTART → TG 通知。
+- `link_to_sb.py`：把节点链接转成 sing-box 配置（`vless` / `vmess` / `trojan` / `hysteria2` / `hy2` /
+  `tuic` / `ss` / `socks5` / `http` 等），兼容 `reality` 与 `mport` 端口段。
 
-- **首选：邮箱密码。** 仓库 Settings → Secrets and variables → Actions 里加两条：
-  - `PELLA_EMAIL`：Pella 账号邮箱
-  - `PELLA_PASSWORD`：Pella 账号密码
+## GitHub Actions Secrets
 
-  脚本会自己打开 `https://www.pella.app/login`，用 Clerk 的登录表单登录
-  （邮箱框 `input[name=identifier]`、密码框 `input[name=password]`、
-  提交按钮 `.cl-formButtonPrimary`），登录成功再进续期流程。密码只用于登录，
-  不写进日志和通知。
-- **回退：cookie。** 不加邮箱密码，改加 `PELLA_COOKIE`，填登录状态下
-  DevTools → Application → Cookies 里 `__client` 的值（整段 Cookie 头也认，只取 `__client`）。
-  导出前必须确认 pella 是登录状态，登出后导出的 `__client` 指向的客户端上没有会话，续期必然失败。
-- 两者都没配：脚本直接退出并提示缺凭据，不会空跑。
+| Secret | 必填 | 说明 |
+|---|---|---|
+| `PELLA_EMAIL` / `PELLA_PASSWORD` | 推荐 | 邮箱密码登录。打开 `https://www.pella.app/login` 自动填表登录（选择器同时兼容新版 `input[name=email]` + `button[type=submit]` 与旧版 `input[name=identifier]` + `.cl-formButtonPrimary`）。密码不写进日志和通知 |
+| `PELLA_COOKIE` | 回退 | 不配邮箱密码时用。登录状态下 DevTools → Application → Cookies 里 **`__client`** 的值（也可粘整段 Cookie 头，脚本自动去掉绑 IP 的 `__cf` 系 cookie，保留 `__client` 等）。`__client` 必须来自**已登录**的浏览器，否则客户端上无会话（`sessions=0`） |
+| `TG_BOT_TOKEN` / `TG_CHAT_ID` | 否 | Telegram 通知（也兼容 `TG_TOKEN` / `TG_CHAT` 变量名） |
+| `SERVER_ID` | 否 | pella 服务器 id（URL `/server/<id>` 那串），不填用脚本默认那台 |
+| `NODE_LINK` | 否 | 节点分享链接。填了自动起本地 sing-box 出口；留空直连 |
 
-**2. 其余 Secret**
+登录凭据两者都没配：退出码 `2`，不空跑。登录态失效/cookie 无会话：退出码 `3`。
 
-`TG_BOT_TOKEN` + `TG_CHAT_ID`（续期结果通知）、`SERVER_ID`（不填则用默认那台）、
-`NODE_LINK`（可选，代理分享链接；不填就直连）。
+## 判成功与退出码（不假绿）
 
-**3. 跑起来**
+- **只刷未领的 cuty 24h**（`srnky.com` 32h 跳过）；`renew_links` 全量打日志（含 `claimed`）。
+- 没读到未领 cuty 时先等页面同步、再隔 90 秒重读 2 次；准备开刷前再复核一次 `claimed` 状态，
+  标记翻转成已领就跳过本轮（不白走门禁）。
+- **成功只认回读**：重新请求 `GET api.pella.app/server/detailed?id=`，比较 `expiry`（UTC）是否变大。
+  即使浏览器回跳追踪超时，只要回读到期时间涨了也算成功。
+- 有提交但**没加上时长** → 该次记失败，**整体退出码 `1`，Actions 显示失败**（不假绿）。
+- 没链接可领（都已领过）属于正常状态，退出码 `0` 并汇报剩余时间。
+- 续期成功且服务器 running 时自动点 **RESTART**；服务器 offline 时先点 **START** 拉起来再刷。
 
-- 定时：cron 一天四次（UTC 00:00 / 06:00 / 12:00 / 18:00，即北京 08:00 / 14:00 / 20:00 / 02:00），不用手动管。
-- 手动：Actions → Pella Auto Renew → Run workflow，分支选 **main**。
+## 定时与触发
 
-**4. 看结果**
+- cron `0 0,6,12,18 * * *`（UTC 00:00 / 06:00 / 12:00 / 18:00，北京 08:00 / 14:00 / 20:00 / 02:00）。
+- 手动：Actions → Pella Auto Renew → Run workflow（分支 `main`）。
+- 每次运行结束把 `time.txt` 提交到当前分支保活，并清理本 workflow 的历史 run（只留本次）。
 
-日志从 `[0/4] 代理` 起是主流程，`登录方式:` 那行会告诉你这次用的是邮箱密码还是 cookie；
-续期结果看 TG 通知。失败时日志会给具体原因（登录没成功 / cookie 无会话 / 门禁没过等），
-不用猜。
+## 本地 / VPS 运行
 
-## 真实流程（2026-12-18 抓包还原）
+```bash
+pip install patchright
+python -m patchright install chromium
 
-1. 登录面板（邮箱密码首选，未配则注入 Clerk 会话 cookie）后打开服务器页；
-   页面自己会请求 `GET api.pella.app/server/detailed?id=<id>`，从这个 JSON 取
-   `expiry`（UTC 的 `HH:MM:SS DD/MM/YYYY`）和 `renew_links`。
-   ⚠️ 页面上那句 `Your server is expiring in -45 Hours ...` 是前端自己算错的，不能用它判时间。
-2. 只刷 `cuty.io` 那条链接（`srnky.com` 的 32 小时那条不自动做）。门禁少一步都不给时长：
-   - `cuty.io/<slug>` → `cuttty.com/<slug>`
-   - 第 1 页：等 ladder 锁放开 → 点 Continue
-   - 第 2 页：Turnstile 验证 → 点 I am not a robot
-   - 第 3 页：8 秒倒计时 → 点 Go
-   - `POST cuttty.com/go/<slug>` → 302 `https://pella.app/renew/<token>`
-   - 该页前端自己 `POST api.pella.app/server/renew?id=<token>` → `{"success":"Server renewed succesfully"}`
-3. 回读 `/server/detailed` 对比 expiry 确认时长真加上了 → 点 RESTART → TG 通知。
+# 本地可用 .env 写 PELLA_EMAIL/PELLA_PASSWORD 或 PELLA_COOKIE、NODE_LINK、TG_BOT_TOKEN、TG_CHAT_ID
+python renew_run.py            # 实跑一次（配了 NODE_LINK 会自动下载并拉起 sing-box）
+HEADLESS=1 python renew_run.py # 调试用无头模式（线上默认 headless=False + xvfb）
 
-## 实现要点
-
-- SeleniumBase UC 模式 + Chromium，`headless=False` 运行（CI 里套 `xvfb-run -a`）：
-  Turnstile 在数据中心 IP 上是交互式挑战，普通 Playwright 点不动，UC 模式用真实鼠标事件 + 去 CDP 痕迹才能过。
-- 按钮用 `aria-disabled` 锁，光看 `.disabled` 会点早。
-- 广告 iframe / 假跳常让点击不生效：captcha 页用 `uc_gui_click_captcha()`，Go 页先真实鼠标点、没反应再退 JS click。
-- 时间一律以 API 返回的 `expiry`（UTC）为准；冷却看 `last_renew_update + 24h`，不看锚点灰不灰。
-- 可选 sing-box 代理出口（`NODE_LINK`），住宅 IP 过 Turnstile 更稳。
-
-## 定时
-
-- 一天四次：UTC 00:00 / 06:00 / 12:00 / 18:00（北京 08:00 / 14:00 / 20:00 / 02:00），
-  cron `0 0,6,12,18 * * *`。
-- **可刷判据跟 pella 自己的前端一致：只要有「未领」的 cuty 链接就刷**，没有
-  「上次续期 + 24h」这种时间闸门。pella 前端那个 `Add 24 Hours (cuty)` 按钮的
-  `disabled` 只看「更新中 || 已领」（源码里 `disabled:b||e.claimed`），链接没被领
-  就是可点的。所以脚本不再拿 `last_renew_update` 卡自己——以前就是这里判断错了，
-  把明明能刷的轮次挡掉了。
-- 链接按 ~24h 轮换（页面上写 `Links update every 24 hours`）：领掉之后到下次轮换前
-  不会再有可领链接，所以一天最多也就刷上一次，不用担心重复刷。
-- 没有 cuty 链接时只汇报剩余时间，不报错。
-
-## Secrets（仓库 Settings -> Secrets and variables -> Actions）
-
-**首选邮箱密码登录**，不用导出 cookie：填了 `PELLA_EMAIL` + `PELLA_PASSWORD`，
-脚本会自己在 `https://www.pella.app/login` 上用 Clerk 的登录表单登录（邮箱框
-`input[name=identifier]`、密码框 `input[name=password]`、提交按钮
-`.cl-formButtonPrimary`），登录成功再进续期流程。
-
-没填邮箱密码时，回退到 cookie：脚本**只认 `__client` 这一个 cookie**，其余
-（`__client_uat`、`__session` 等）不用填。`PELLA_COOKIE` 直接填 `__client` 的值即可；
-如果整段粘了 Cookie 请求头（`a=1; b=2` 那种），脚本会只挑出 `__client`，其余忽略。
-
-判定标准：导出前先确认 pella 页面是**登录状态**。`__client` 里带的客户端 token 是登录态的载体，
-登出后再导出，脚本拿它去问 Clerk 会被判定为无会话，续期必然失败。
-
-**自检方法**（只针对 cookie 方式）：在已登录的 pella 页面控制台里跑这一句，
-看客户端上挂了几个会话：
-
-```js
-fetch('https://clerk.pella.app/v1/client', {credentials:'include'})
-  .then(r => r.json())
-  .then(d => console.log('client_id=' + d.response.id,
-                         'sessions=' + d.response.sessions.length));
+# Linux / VPS：
+xvfb-run -a -s "-screen 0 1280x800x24" python renew_run.py
 ```
-
-`sessions` 必须 **大于 0** 才算登录态。脚本日志里的 `client_id` 就是注入的 `__client`
-指向的客户端——两个 `client_id` 对不上，说明粘的不是当前浏览器正在用的那个 `__client`。
-
-**更省事的判断**：不用跑上面这句。只要 pella 页面上能正常看到你的服务器列表（没被弹去登录页），
-这个浏览器就是登录态，直接从它的 F12 → Application → Cookies → pella.app 里复制 `__client`
-即可，那份值必然指向一个有会话的客户端。
-
-| Secret | 说明 |
-|---|---|
-| `PELLA_EMAIL` | Pella 账号邮箱（**首选登录方式**，和 `PELLA_PASSWORD` 一起填） |
-| `PELLA_PASSWORD` | Pella 账号密码（只用于登录，不写进日志/通知） |
-| `PELLA_COOKIE` | 可选，回退用。登录状态下 DevTools → Application → Cookies 里 **`__client`** 的值（脚本只认这一个；粘整段 Cookie 头时只取 `__client`） |
-| `TG_BOT_TOKEN` | Telegram 机器人 token（通知用） |
-| `TG_CHAT_ID` | Telegram 通知目标 chat id |
-| `SERVER_ID` | pella 服务器 id（服务器页 URL `/server/<id>` 里那串）；不填则用默认那台 |
-| `NODE_LINK` | 可选。代理分享链接（`hysteria2://` / `vless://` / `vmess://`），脚本会转成 sing-box 配置让浏览器走它出口；不填就直连 |
-
-## 手动触发
-
-Actions -> Pella Auto Renew -> Run workflow。

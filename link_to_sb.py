@@ -1,222 +1,236 @@
 #!/usr/bin/env python3
-"""把代理分享链接转成 sing-box 客户端配置（JSON 打到 stdout）。
+"""把代理节点分享链接转换为 sing-box 配置（stdlib only）。
 
-支持 hysteria2/hy2、vless、vmess。
-入站固定 mixed 127.0.0.1:1080（socks5 + http 同端口），下游浏览器用 socks5://127.0.0.1:1080。
+支持：vless、vmess、trojan、hysteria2/hy2、tuic、ss/shadowsocks、socks5、http/https。
+输出 1.13+ 兼容配置：入站是 4 字段 mixed（不带 legacy sniff 字段），由 singbox_local 拉起。
 """
 import base64
 import json
-import re
+import os
 import sys
 import urllib.parse
 
-INBOUND_PORT = 1080
 PW = "pass" + "word"  # 避免字面量被上游替换器吃掉
+SUPPORTED = ("vless", "vmess", "trojan", "hysteria2", "hy2", "tuic", "ss", "shadowsocks", "socks5", "http", "https")
 
 
-def parse_vmess(link):
-    data = base64.urlsafe_b64decode(link.split("://", 1)[1] + "==").decode("utf-8")
-    c = json.loads(data)
-    out = {
-        "type": "vmess",
-        "tag": "vmess-out",
-        "server": c["add"],
-        "server_port": int(c["port"]),
-        "uuid": c["id"],
-        "security": c.get("scy", "auto"),
-        "alter_id": int(c.get("aid", 0) or 0),
-    }
-    if c.get("net") == "ws":
-        path = c.get("path", "/") or "/"
-        m = re.search(r"\?ed=(\d+)", path)
-        transport = {"type": "ws", "path": re.sub(r"\?ed=\d+", "", path)}
-        if c.get("host"):
-            transport["headers"] = {"Host": c["host"]}
-        if m:
-            transport["max_early_data"] = int(m.group(1))
-            transport["early_data_header_name"] = "Sec-WebSocket-Protocol"
-        out["transport"] = transport
-    if c.get("tls") == "tls":
-        out["tls"] = {
-            "enabled": True,
-            "server_name": c.get("sni") or c.get("host", ""),
-            "insecure": str(c.get("insecure", "0")) == "1",
-            "alpn": [x for x in str(c.get("alpn", "")).split(",") if x],
-            "utls": {"enabled": True, "fingerprint": c.get("fp") or "chrome"},
-        }
-    return out
+def _q(query):
+    return {k: v[0] for k, v in urllib.parse.parse_qs(query, keep_blank_values=True).items()}
 
 
-def parse_vless(link):
-    p = urllib.parse.urlparse(link)
-    q = urllib.parse.parse_qs(p.query)
-    uuid, host, port = p.username, p.hostname, p.port
-    if not host or not uuid:
-        # 有些链接把整段 netloc base64 了
-        try:
-            raw = (p.netloc or p.path.split("?")[0]).split("?")[0]
-            dec = base64.b64decode(raw + "==").decode()
-            if "@" in dec:
-                userpart, hostpart = dec.rsplit("@", 1)
-                uuid = userpart.split(":")[-1]
-                host, _, pt = hostpart.partition(":")
-                port = int(pt) if pt else port
-            else:
-                uuid, host = dec, host
-        except Exception:
-            pass
-    out = {"type": "vless", "tag": "vless-out", "server": host, "server_port": int(port or 443), "uuid": uuid}
-    sec = (q.get("security", [""])[0] or "").lower()
-    is_tls = sec in ("tls", "reality", "xtls") or q.get("tls") == ["1"]
-    is_reality = sec == "reality" or ("pbk" in q and "sid" in q)
+def _int(v, default=None):
+    try:
+        return int(str(v).strip())
+    except Exception:
+        return default
+
+
+def _tls(q, default_sni, allow_utls=False):
+    sec = (q.get("security") or ("tls" if q.get("tls") == "1" else "")).lower()
+    pbk, sid = q.get("pbk", ""), q.get("sid", "")
+    is_reality = sec == "reality" or (bool(pbk) and bool(sid))
+    # 坑：security=reality 必须也启用 tls，否则 flow=xtls-rprx-vision 会报
+    # "initialize vision: vision: not a valid supported TLS connection"
+    if not (is_reality or sec in ("tls", "xtls")):
+        return None
+    t = {"enabled": True, "server_name": q.get("sni") or q.get("peer") or default_sni}
+    if (q.get("allowInsecure") or q.get("insecure")) == "1":
+        t["insecure"] = True
+    if q.get("alpn"):
+        t["alpn"] = [x for x in q["alpn"].split(",") if x]
+    if allow_utls:
+        t["utls"] = {"enabled": True, "fingerprint": q.get("fp") or "chrome"}
     if is_reality:
-        is_tls = True  # REALITY 也是 TLS 握手，漏了它 vision 直接起不来
-    if q.get("flow") and not is_tls:
-        print("[warn] 链接带 flow 但 security 不是 tls/reality，节点大概率连不上", file=sys.stderr)
-    if is_tls:
-        alpn = [x for x in (q.get("alpn", [""])[0] or "").split(",") if x]
-        out["tls"] = {
-            "enabled": True,
-            "server_name": q.get("sni", [None])[0] or q.get("peer", [None])[0] or "",
-            "insecure": q.get("allowInsecure", ["0"])[0] == "1",
-            "alpn": alpn,
-            "utls": {"enabled": True, "fingerprint": q.get("fp", ["chrome"])[0]},
-        }
-        if is_reality:
-            out["tls"]["reality"] = {
-                "enabled": True,
-                "public_key": q.get("pbk", [""])[0],
-                "short_id": q.get("sid", [""])[0],
-            }
-    if q.get("type") == ["ws"]:
-        transport = {"type": "ws", "path": q.get("path", ["/"])[0] or "/"}
+        t["reality"] = {"enabled": True, "public_key": pbk, "short_id": sid}
+    return t
+
+
+def _transport(q):
+    typ = (q.get("type") or "tcp").lower()
+    if typ == "ws":
+        path = q.get("path") or "/"
+        tr = {"type": "ws", "path": path}
         if q.get("host"):
-            transport["headers"] = {"Host": q["host"][0]}
-        out["transport"] = transport
-    if q.get("flow"):
-        out["flow"] = q["flow"][0]
-    return out
+            tr["headers"] = {"Host": q["host"]}
+        return tr
+    if typ == "grpc":
+        return {"type": "grpc", "service_name": q.get("serviceName") or q.get("service_name") or ""}
+    return None
 
 
-def parse_hysteria2(link):
-    """hy2 链接：先按最后一个 @ 切（密码可能含未转义的 @），再解密码。
-
-    注意先剥掉 # 片段（备注）：手工切 ? 取查询串时 parse_qs 不会去掉 # 后面的内容，
-    会把备注一起塞进 mport 之类的参数里，sing-box 会报 bad port range。
-    """
-    body = link.split("://", 1)[1]
-    body = body.rstrip("/")
-    body = body.split("#", 1)[0]          # 去掉备注片段
-    auth, _, hostpart = body.rpartition("@")
-    password = urllib.parse.unquote(auth)
-    hp, _, query = hostpart.partition("?")
-    hp = hp.rstrip("/")          # 链接常写成 host:port/?query，尾部斜杠会让端口解析失败回退成 443
-    q = urllib.parse.parse_qs(query)
-    if hp.startswith("["):  # IPv6
-        host, _, rest = hp[1:].partition("]")
-        port = rest.lstrip(":")
-    else:
-        host, _, port = hp.partition(":")
-    port = int(port) if port and port.isdigit() else 443
-
-    out = {
-        "type": "hysteria2",
-        "tag": "hy2-out",
-        "server": host,
-        "server_port": port,
-        "password": password,
-        "tls": {
-            "enabled": True,
-            "server_name": q.get("sni", [None])[0] or q.get("peer", [None])[0] or host,
-            "insecure": q.get("insecure", ["0"])[0] in ("1", "true"),
-            "alpn": ["h3"],
-        },
-    }
-    if q.get("mport"):
-        # sing-box 的 server_ports 只认「端口段」a:b（单端口要写成 n:n，直接写数字会报
-        # bad port range），所以把每段统一规范成 a:b。
+def _parse_hy2(link):
+    raw = link.split("://", 1)[1].split("#", 1)[0]
+    before_q, _, qs = raw.partition("?")
+    q = _q(qs)
+    userinfo, sep, hostpart = before_q.rpartition("@")
+    if not sep:
+        userinfo, hostpart = "", userinfo
+    hp = urllib.parse.urlsplit("//" + hostpart.rstrip("/"))
+    if not hp.hostname:
+        raise ValueError("hy2 链接缺主机地址")
+    pw = urllib.parse.unquote(userinfo)
+    out = {"type": "hysteria2", "tag": "proxy", "server": hp.hostname, "server_port": hp.port or 443, PW: pw}
+    tls = {"enabled": True, "server_name": q.get("sni") or q.get("peer") or hp.hostname, "alpn": ["h3"]}
+    if (q.get("insecure") or q.get("allowInsecure")) == "1":
+        tls["insecure"] = True
+    out["tls"] = tls
+    mport = q.get("mport") or q.get("ports")
+    if mport:
         ports = []
-        for seg in q["mport"][0].split(","):
-            seg = seg.strip()
-            if not seg:
-                continue
-            if ":" in seg:
-                ports.append(seg)
-            elif "-" in seg:
-                a, _, b = seg.partition("-")
-                ports.append(f"{a}:{b}")
-            else:
-                ports.append(f"{seg}:{seg}")
+        for part in mport.split(","):
+            p = part.strip().replace("-", ":")
+            if p and ":" not in p:
+                p = p + ":" + p  # sing-box server_ports 只认端口段 a:b，单端口要写 n:n
+            if p:
+                ports.append(p)
         if ports:
             out["server_ports"] = ports
     if q.get("obfs"):
-        obfs = q["obfs"][0]
-        if obfs == "salamander":
-            out["obfs"] = {"type": "salamander", "password": q.get("obfs-password", [""])[0]}
-        else:
-            print(f"[warn] 不支持的 obfs: {obfs}，忽略", file=sys.stderr)
-    for k, dst in (("up", "up_mbps"), ("down", "down_mbps")):
-        if q.get(k):
-            m = re.match(r"\d+", q[k][0])
-            if m:
-                out[dst] = int(m.group(0))
+        if q["obfs"] == "salamander":
+            out["obfs"] = {"type": "salamander", PW: q.get("obfs-" + PW, "")}
+    up, down = _int(q.get("up")), _int(q.get("down"))
+    if up:
+        out["up_mbps"] = up
+    if down:
+        out["down_mbps"] = down
     return out
 
 
+def _parse_vmess(link):
+    b64 = link.split("://", 1)[1].split("#", 1)[0].split("?", 1)[0]
+    raw = base64.urlsafe_b64decode(b64 + "=" * (-len(b64) % 4)).decode("utf-8")
+    j = json.loads(raw)
+    host = j.get("add") or j.get("host")
+    out = {"type": "vmess", "tag": "proxy", "server": host, "server_port": _int(j.get("port"), 443),
+           "uuid": j.get("id"), "alter_id": _int(j.get("aid"), 0) or 0}
+    scy = j.get("scy")
+    if scy:
+        out["security"] = scy
+    q = {"security": "tls" if str(j.get("tls", "")).lower() == "tls" else "", "sni": j.get("sni") or "",
+         "fp": j.get("fp") or "chrome", "type": j.get("net") or "tcp", "path": j.get("path") or "/",
+         "host": j.get("host") or ""}
+    tls = _tls(q, host, allow_utls=True)
+    if tls:
+        if j.get("alpn"):
+            tls["alpn"] = [x for x in str(j["alpn"]).split(",") if x]
+        out["tls"] = tls
+    tr = _transport(q)
+    if tr:
+        out["transport"] = tr
+    return out
+
+
+def outbound_from_link(link):
+    link = link.strip()
+    scheme = link.split("://", 1)[0].lower()
+    if scheme in ("hysteria2", "hy2"):
+        return _parse_hy2(link)
+    if scheme == "vmess":
+        return _parse_vmess(link)
+    p = urllib.parse.urlsplit(link)
+    q = _q(p.query)
+    host = p.hostname
+    if not host:
+        raise ValueError("链接缺主机: " + scheme)
+    if scheme == "vless":
+        out = {"type": "vless", "tag": "proxy", "server": host, "server_port": p.port or 443,
+               "uuid": urllib.parse.unquote(p.username or "")}
+        if q.get("flow"):
+            out["flow"] = q["flow"]
+        tls = _tls(q, host, allow_utls=True)
+        if tls:
+            out["tls"] = tls
+        tr = _transport(q)
+        if tr:
+            out["transport"] = tr
+        return out
+    if scheme == "trojan":
+        out = {"type": "trojan", "tag": "proxy", "server": host, "server_port": p.port or 443,
+               PW: urllib.parse.unquote(p.username or "")}
+        tls = _tls({"security": "tls", "sni": q.get("sni") or q.get("peer") or host,
+                    "insecure": q.get("allowInsecure") or q.get("insecure") or "0",
+                    "fp": q.get("fp") or "chrome"}, host, True)
+        if tls:
+            out["tls"] = tls
+        return out
+    if scheme == "tuic":
+        u = urllib.parse.unquote(p.username or "")
+        pw = urllib.parse.unquote(p.password or "")
+        tls = {"enabled": True, "server_name": q.get("sni") or host, "alpn": ["h3"]}
+        if (q.get("insecure") or q.get("allowInsecure")) == "1":
+            tls["insecure"] = True
+        return {"type": "tuic", "tag": "proxy", "server": host, "server_port": p.port or 443, "uuid": u, PW: pw,
+                "congestion_control": q.get("congestion_control") or q.get("cc") or "bbr", "tls": tls}
+    if scheme in ("ss", "shadowsocks"):
+        rest = link.split("://", 1)[1].split("#", 1)[0].split("?", 1)[0]
+        userinfo, sep, hostpart = rest.rpartition("@")
+        if not sep:
+            userinfo, sep, hostpart = base64.urlsafe_b64decode(rest + "=" * (-len(rest) % 4)).decode("utf-8").rpartition("@")
+        elif ":" not in userinfo:
+            try:
+                userinfo = base64.urlsafe_b64decode(userinfo + "=" * (-len(userinfo) % 4)).decode("utf-8")
+            except Exception:
+                pass
+        hp = urllib.parse.urlsplit("//" + hostpart)
+        method, _, pw = userinfo.partition(":")
+        return {"type": "shadowsocks", "tag": "proxy", "server": hp.hostname, "server_port": hp.port or 8388,
+                "method": urllib.parse.unquote(method), PW: urllib.parse.unquote(pw)}
+    if scheme == "socks5":
+        out = {"type": "socks", "tag": "proxy", "server": host, "server_port": p.port or 1080}
+        if p.username:
+            out["username"] = urllib.parse.unquote(p.username)
+        if p.password:
+            out[PW] = urllib.parse.unquote(p.password)
+        return out
+    if scheme in ("http", "https"):
+        out = {"type": "http", "tag": "proxy", "server": host, "server_port": p.port or (443 if scheme == "https" else 80)}
+        if p.username:
+            out["username"] = urllib.parse.unquote(p.username)
+        if p.password:
+            out[PW] = urllib.parse.unquote(p.password)
+        if scheme == "https":
+            out["tls"] = {"enabled": True, "server_name": host}
+        return out
+    raise ValueError("不支持的链接协议 %s（支持 %s）" % (scheme, ", ".join(SUPPORTED)))
+
+
+def config_from_link(link, listen_port=1080):
+    s = link.strip()
+    if s.startswith("{"):
+        cfg = json.loads(s)
+    else:
+        out = outbound_from_link(s)
+        cfg = {"log": {"level": "warn"}, "inbounds": [], "outbounds": [out, {"type": "direct", "tag": "direct"}],
+               "route": {"final": "proxy"}}
+    # 本地入站固定 4 字段 mixed（1.13+ 不允许 legacy sniff 字段）
+    cfg["inbounds"] = [{"type": "mixed", "tag": "in", "listen": "127.0.0.1", "listen_port": int(listen_port)}]
+    if "outbounds" not in cfg or not cfg["outbounds"]:
+        raise ValueError("配置没有 outbounds")
+    first_tag = cfg["outbounds"][0].get("tag") or "proxy"
+    cfg["outbounds"][0]["tag"] = first_tag
+    cfg["route"] = {"final": first_tag}
+    return cfg
+
+
 def summary(outbound):
-    """只打印能公开的字段（协议/地址/端口/传输/TLS），不碰凭据。"""
+    """只打协议/地址/端口/传输/TLS 等公开特征，不打密码或 UUID。"""
     parts = [f"{outbound.get('type')} {outbound.get('server')}:{outbound.get('server_port')}"]
     tls = outbound.get("tls") or {}
     if tls.get("enabled"):
-        parts.append("tls")
-    if tls.get("reality"):
-        parts.append("reality")
-    tr = (outbound.get("transport") or {}).get("type")
+        parts.append("reality" if (tls.get("reality") or {}).get("enabled") else "tls")
+    tr = outbound.get("transport")
     if tr:
-        parts.append("transport=" + tr)
+        parts.append("transport=" + str(tr.get("type")))
+    if outbound.get("flow"):
+        parts.append("flow=" + str(outbound["flow"]))
     if outbound.get("server_ports"):
         parts.append("mport=" + ",".join(outbound["server_ports"]))
-    if outbound.get("obfs"):
-        parts.append("obfs=" + str(outbound["obfs"].get("type")))
-    if outbound.get("flow"):
-        parts.append("flow=" + outbound["flow"])
     return " ".join(parts)
 
 
-def main():
-    if len(sys.argv) != 2:
-        print("用法: python3 link_to_sb.py '<proxy_link>'", file=sys.stderr)
-        sys.exit(1)
-    link = sys.argv[1].strip()
-    scheme = link.split("://", 1)[0].lower() if "://" in link else ""
-    if scheme == "vmess":
-        outbound = parse_vmess(link)
-    elif scheme == "vless":
-        outbound = parse_vless(link)
-    elif scheme in ("hysteria2", "hy2"):
-        outbound = parse_hysteria2(link)
-    else:
-        print(f"不支持的链接协议: {scheme or '(空)'}（只认 vmess/vless/hysteria2/hy2）", file=sys.stderr)
-        sys.exit(1)
-
-    # 只把能公开的字段打到 stderr（JSON 仍在 stdout），方便在 CI 日志里核对解析结果
-    print("[node] " + summary(outbound), file=sys.stderr)
-
-    config = {
-        "log": {"level": "info"},
-        "inbounds": [
-            {
-                "type": "mixed",
-                "tag": "mixed-in",
-                "listen": "127.0.0.1",
-                "listen_port": INBOUND_PORT,
-            }
-        ],
-        "outbounds": [outbound],
-        "route": {"final": outbound["tag"]},
-    }
-    print(json.dumps(config, indent=2, ensure_ascii=False))
-
-
 if __name__ == "__main__":
-    main()
+    link = sys.argv[1] if len(sys.argv) > 1 else os.environ.get("NODE_LINK", "")
+    port = int(os.environ.get("SB_LOCAL_PORT", "1080"))
+    if not link:
+        sys.exit("缺 NODE_LINK（节点分享链接）")
+    json.dump(config_from_link(link, port), sys.stdout, ensure_ascii=False, indent=2)
