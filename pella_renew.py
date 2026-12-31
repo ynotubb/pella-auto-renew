@@ -16,6 +16,8 @@
 import datetime as dt
 import json
 import os
+import shutil
+import subprocess
 import sys
 import time
 import urllib.parse
@@ -463,6 +465,36 @@ def click_restart(page):
 
 # ---------------------------------------------------------------- Patchright 原生门禁
 
+def _xdotool_ready():
+    return sys.platform.startswith("linux") and bool(shutil.which("xdotool")) and bool(os.environ.get("DISPLAY"))
+
+
+def gui_click(page, x, y):
+    """真实鼠标点击（优先 X11 xdotool XTEST，对齐 SeleniumBase uc_gui_click 的效果；无 xdotool 退回 CDP 鼠标）。
+
+    与 Playwright page.mouse.click（CDP Input.dispatchMouseEvent）的区别：xdotool 由 X server
+    派发真实输入事件给 Chromium，Turnstile 交互挑战更认这种系统级点击。
+    """
+    page.bring_to_front()
+    if _xdotool_ready():
+        try:
+            off = page.evaluate(
+                "() => ({l: window.screenX, t: window.screenY + (window.outerHeight - window.innerHeight)})"
+            )
+            sx = int(round(off["l"] + x))
+            sy = int(round(off["t"] + y))
+            subprocess.run(["xdotool", "mousemove", "--sync", str(sx - 20), str(sy - 8)], timeout=5, capture_output=True)
+            time.sleep(0.12)
+            subprocess.run(["xdotool", "mousemove", "--sync", str(sx), str(sy)], timeout=5, capture_output=True)
+            time.sleep(0.08)
+            subprocess.run(["xdotool", "click", "1"], timeout=5, capture_output=True)
+            return f"xdotool({sx},{sy})"
+        except Exception as e:
+            log("    [cuty] xdotool 失败，退回 CDP 鼠标:", str(e)[:80])
+    page.mouse.click(x, y, delay=80)
+    return f"cdp({x:.0f},{y:.0f})"
+
+
 INSECURE_JS = """
 () => {
     const els = document.querySelectorAll('button, a, input[type=button], input[type=submit], [role=button]');
@@ -749,16 +781,14 @@ def browser_gate_cutty(ctx, start_url, reward=24, timeout_s=300):
                                             src_host = ""
                                         break
                             if box:
-                                # 纯鼠标坐标点击（带轻微偏移，避免固定像素重复），不会被 actionability 卡 3s
+                                # 系统级真实鼠标点击（X11 xdotool，无 xdotool 环境退回 CDP 鼠标）
                                 import random as _rnd
-                                cx = box["x"] + 22 + _rnd.uniform(-2, 2)
-                                cy = box["y"] + box["height"] / 2 + _rnd.uniform(-1, 1)
-                                page.mouse.move(cx - 10, cy - 5, steps=3)
-                                page.mouse.move(cx, cy, steps=4)
-                                page.mouse.click(cx, cy, delay=80)
+                                x_rel = 22 + _rnd.uniform(-2, 2)
+                                y_rel = box["height"] / 2 + _rnd.uniform(-1, 1)
+                                way = gui_click(page, box["x"] + x_rel, box["y"] + y_rel)
                                 ts_clicks += 1
-                                log(f"    [cuty] 点 Turnstile 勾选框（第 {ts_clicks} 次）"
-                                    f" iframe={src_host} box=({box['x']:.0f},{box['y']:.0f},{box['width']:.0f}x{box['height']:.0f}) click=({cx:.0f},{cy:.0f})")
+                                log(f"    [cuty] 点 Turnstile 勾选框（第 {ts_clicks} 次，{way}）"
+                                    f" iframe={src_host} box=({box['x']:.0f},{box['y']:.0f},{box['width']:.0f}x{box['height']:.0f})")
                         except Exception as e:
                             log("    [cuty] Turnstile 点击异常:", str(e)[:80])
                 page.wait_for_timeout(1500)

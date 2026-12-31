@@ -39,8 +39,10 @@ jobs:
             ~/.cache/pella-sb
           key: pella-patchright-sb-${{ runner.os }}-1
 
-      - name: 🛠️ 安装 Patchright
+      - name: 🛠️ 安装 Patchright 与 xdotool
         run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq xdotool xvfb
           pip install patchright
           python -m patchright install --with-deps chromium
           python -c "import patchright; print('patchright ok')"
@@ -58,7 +60,7 @@ jobs:
           NODE_LINK: ${{ secrets.NODE_LINK }}
           FORCE_DIRECT: ${{ github.event.inputs.direct == true && '1' || '' }}
         run: |
-          xvfb-run -a -s "-screen 0 1280x800x24" python renew_run.py --once
+          xvfb-run -a -s "-screen 0 1920x1080x24" python renew_run.py --once
 
       - name: 📷 上传失败截图
         if: failure()
