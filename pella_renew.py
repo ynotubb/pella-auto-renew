@@ -526,9 +526,21 @@ def calibrated_gui_click(page, box, cal_cache):
             break
 
     if not found:
+        # 全窗口网格兜底扫描（不依赖任何窗口偏移公式，直接在屏幕上找 iframe 区域）
+        for sy in range(200, 900, 35):
+            for sx in (240, 290, 340, 420):
+                _xdotool(["mousemove", "--sync", str(sx), str(sy)])
+                time.sleep(0.04)
+                if _ts_hovered(page):
+                    # 以该点为基准继续向左找框内偏左位置（尽量靠近勾选框）
+                    found = (int(sx - base_sx), int(sy - base_sy), sx, sy)
+                    break
+            if found:
+                break
+
+    if not found:
         cal_cache.pop("off", None)
         raise RuntimeError(f"鼠标扫描未命中 Turnstile iframe hover（预估屏幕点 {base_sx:.0f},{base_sy:.0f}）")
-
     ox, oy, cx, cy = found
     cal_cache["off"] = (ox, oy)
     _xdotool(["mousemove", "--sync", str(cx - 5), str(cy - 2)])
@@ -1080,7 +1092,7 @@ def main():
     with sync_playwright() as pw:
         b = pw.chromium.launch(**launch_kw)
         try:
-            ctx = b.new_context(viewport={"width": 1280, "height": 800}, locale="zh-CN")
+            ctx = b.new_context(viewport=None, locale="zh-CN")
             if not use_email:
                 cookies = []
                 for k, v in parse_cookies(os.environ.get("PELLA_COOKIE", "")).items():
