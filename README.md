@@ -7,7 +7,7 @@ Pella.app 免费服务器自动续期：**Patchright** headed 浏览器走原生
 架构与 [hostrix-patchright](https://github.com/guanxi660-crypto/hostrix-patchright) 一致：
 
 - `singbox_local.py`：自动找/下载 sing-box（默认 `1.14.10`，缓存在 `~/.cache/pella-sb`）、自动挑空闲端口、
-  `check` 校验、起本地 mixed 入站、实测出口 IP，把本地代理地址写进环境变量 `PELLA_LOCAL_PROXY_URL`。
+  `check` 校验、起本地 mixed 入站、实测出口（先轮换多个查 IP 站，查 IP 站被节点屏蔽时回退实测 `pella.app` 可达即放行），把本地代理地址写进环境变量 `PELLA_LOCAL_PROXY_URL`。
   浏览器走该出口；起不来直接报错退出（`exit 1`），不偷偷直连。
 - `renew_run.py`：入口包装。本地读 `.env`，GH 读环境变量；拉起/收尾 sing-box；透传退出码。
 - `pella_renew.py`：登录（邮箱密码优先，或 `__client` cookie）→ 读 `expiry` / `renew_links` →

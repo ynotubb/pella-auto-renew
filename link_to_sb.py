@@ -214,7 +214,7 @@ def config_from_link(link, listen_port=1080):
 
 def summary(outbound):
     """只打协议/地址/端口/传输/TLS 等公开特征，不打密码或 UUID。"""
-    parts = [f"{outbound.get('type')} {outbound.get('server')}:{outbound.get('server_port')}"]
+    parts = [f"{outbound.get('type')} {outbound.get('server')}:{outbound.get('server_port')}" if outbound.get("server") else str(outbound.get("type"))]
     tls = outbound.get("tls") or {}
     if tls.get("enabled"):
         parts.append("reality" if (tls.get("reality") or {}).get("enabled") else "tls")

@@ -14,6 +14,8 @@ import subprocess
 import tarfile
 import tempfile
 import time
+import urllib.error
+import urllib.parse
 import urllib.request
 import zipfile
 from pathlib import Path
@@ -148,23 +150,12 @@ class SingboxProxy:
             else:
                 raise RuntimeError("sing-box 端口未就绪\n" + self._log_tail(log_path))
 
-            opener = urllib.request.build_opener(urllib.request.ProxyHandler({"http": self.proxy_url, "https": self.proxy_url}))
-            exit_ip = None
-            err = None
-            for _ in range(4):
-                try:
-                    with opener.open("https://api.ipify.org", timeout=15) as r:
-                        exit_ip = r.read().decode().strip()
-                        break
-                except Exception as e:
-                    err = e
-                    time.sleep(2)
-            if not exit_ip:
-                raise RuntimeError("sing-box 出口探测失败: %s\n%s" % (err, self._log_tail(log_path)))
-
+            ok, info = self._probe_exit(log_path)
+            if not ok:
+                raise RuntimeError("sing-box 出口探测失败（代理不可用）：\n" + info)
             self._old_env_proxy = os.environ.get("PELLA_LOCAL_PROXY_URL")
             os.environ["PELLA_LOCAL_PROXY_URL"] = self.proxy_url
-            print(f"[proxy] sing-box 已就绪（本地 mixed 127.0.0.1:{self.listen_port}），出口 IP: {exit_ip}", flush=True)
+            print(f"[proxy] sing-box 已就绪（本地 mixed 127.0.0.1:{self.listen_port}），{info}", flush=True)
             return self.proxy_url
         except Exception:
             self.__exit__(None, None, None)
@@ -176,6 +167,67 @@ class SingboxProxy:
             return Path(path).read_text(encoding="utf-8", errors="replace")[-1200:]
         except Exception:
             return ""
+
+    @staticmethod
+    def _fetch_via(proxy_url, url, timeout=10):
+        """经代理 GET 一个 URL。返回 (是否通, 内容或HTTP状态, 错误描述)。
+
+        注意：目标站返回 403/404 等 HTTPError 也说明 TLS+隧道是通的，不能当失败。
+        （仅用于 http:// 代理；socks5 测试走 curl）
+        """
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({"http": proxy_url, "https": proxy_url}))
+        try:
+            with opener.open(url, timeout=timeout) as r:
+                return True, r.read().decode("utf-8", "replace").strip()[:80], ""
+        except urllib.error.HTTPError as e:
+            return True, f"HTTP {e.code}", ""
+        except Exception as e:
+            return False, "", str(e)[:140]
+
+    def _probe_exit(self, log_path):
+        """多站点探测代理出口。
+
+        坑：只测 api.ipify.org 一家时，很多节点屏蔽这类查 IP 站（TLS 直接被 EOF），
+        但正常访问 pella.app 是通的。所以：先轮换多个查 IP 站，全失败再测真实目标站
+        pella.app——只要 pella.app 能经代理拿到 HTTP 响应，就放行继续跑。
+        """
+        ip_sites = [
+            "https://api.ipify.org",
+            "https://api64.ipify.org",
+            "https://api.ip.sb/ip",
+            "https://icanhazip.com",
+            "https://ifconfig.me/ip",
+        ]
+        ip_errs = []
+        for url in ip_sites:
+            ok, val, err = self._fetch_via(self.proxy_url, url, timeout=8)
+            if ok and val and " " not in val:
+                return True, f"出口 IP: {val}（来源 {urllib.parse.urlsplit(url).netloc}）"
+            ip_errs.append(f"{urllib.parse.urlsplit(url).netloc}: {'返回非IP内容' if ok else err}")
+            time.sleep(1)
+
+        ok_p, info_p, err_p = self._fetch_via(self.proxy_url, "https://www.pella.app/login", timeout=12)
+        if ok_p:
+            return True, f"查 IP 站均不通，但经代理访问 pella.app 正常（{info_p}）——代理可用，继续"
+
+        # 最后用 curl 走 socks5 兜底验证一次（urllib 不支持 socks5h）
+        try:
+            r = subprocess.run(
+                ["curl", "-s", "--max-time", "12", "--socks5-hostname", f"127.0.0.1:{self.listen_port}",
+                 "-o", "/dev/null", "-w", "%{http_code}", "https://www.pella.app/login"],
+                capture_output=True, text=True, timeout=15,
+            )
+            if r.stdout.strip() in ("200", "301", "302", "403", "404"):
+                return True, f"HTTP 代理探测异常，但 socks5 实测 pella.app 正常（HTTP {r.stdout.strip()}）"
+        except Exception:
+            pass
+
+        detail = [
+            "查 IP 站全失败：" + "; ".join(ip_errs),
+            f"pella.app 经 HTTP 代理也不通：{err_p}",
+            f"sing-box 日志尾部：\n{self._log_tail(log_path) or '(空)'}",
+        ]
+        return False, "\n".join(detail)
 
     def __exit__(self, exc_type, exc, tb):
         if self.proc is not None:
