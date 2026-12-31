@@ -816,6 +816,27 @@ def main():
                 )
                 return
 
+            # 刷之前再复核一次链接状态：claimed 标记实测会读到旧值（链接其实已领，
+            # 探测却报未领），直接按它开刷会白走一遍门禁（实测就是这样卡在 Turnstile）。
+            # 隔几秒重读确认，标记翻转就跳过本轮，不再浪费门禁。
+            sb.sleep(6)
+            st2 = get_detailed(sb, 60) or st
+            expiry0 = st2.get("expiry", expiry0)
+            all_links, links, cuty_links, skipped = classify_links(st2)
+            log(f"      复核：状态 {st2.get('status')} | 到期(UTC) {expiry0} | {human_left(expiry0)}")
+            log_links("复核 ", all_links, links, cuty_links, skipped)
+            if not cuty_links:
+                log("      复核后 cuty 链接已变成已领（刚才读到的是旧状态），本轮不刷")
+                log("[4/4] 结束")
+                tg_send(
+                    "🇫🇷 Pella 续期通知\nℹ️ 探测到未领 cuty 链接，但复核时已是已领"
+                    "（探测读到旧状态），本轮不刷\n"
+                    f"⏱ 到期(UTC)：{expiry0}（{human_left(expiry0)}）\n"
+                    f"🖥️ 服务器状态：{st2.get('status')}"
+                )
+                return
+            log(f"      复核通过：仍有 {len(cuty_links)} 条未领 cuty 链接")
+
             # 可刷判据跟产品自己的 UI 对齐：pella 前端按钮的 disabled 只看
             # 「更新中 || 已领」（见 2851 chunk 里的 disabled:b||e.claimed），
             # 并没有「上次续期 + 24h」这种时间闸门。所以只要有未领的 cuty 链接就
