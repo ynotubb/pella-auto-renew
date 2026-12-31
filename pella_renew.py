@@ -469,30 +469,74 @@ def _xdotool_ready():
     return sys.platform.startswith("linux") and bool(shutil.which("xdotool")) and bool(os.environ.get("DISPLAY"))
 
 
-def gui_click(page, x, y):
-    """真实鼠标点击（优先 X11 xdotool XTEST，对齐 SeleniumBase uc_gui_click 的效果；无 xdotool 退回 CDP 鼠标）。
+def _xdotool(args):
+    r = subprocess.run(["xdotool"] + args, timeout=5, capture_output=True, text=True)
+    if r.returncode != 0:
+        raise RuntimeError(f"xdotool {' '.join(args[:2])} 返回码 {r.returncode}: {(r.stderr or '').strip()[:100]}")
+    return r
 
-    与 Playwright page.mouse.click（CDP Input.dispatchMouseEvent）的区别：xdotool 由 X server
-    派发真实输入事件给 Chromium，Turnstile 交互挑战更认这种系统级点击。
+
+def _ts_hovered(page):
+    try:
+        return bool(page.evaluate(
+            "() => { const f = document.querySelector('iframe[src*=\"challenges.cloudflare.com\"]'); return f ? f.matches(':hover') : false; }"
+        ))
+    except Exception:
+        return False
+
+
+def calibrated_gui_click(page, box, cal_cache):
+    """先用 xdotool 移动鼠标并用 iframe :hover 闭环校准坐标偏移，再点复选框中心。
+
+    避免 xvfb + viewport 模拟下 window.screenX/outerHeight 估算偏差导致点在框外。
     """
     page.bring_to_front()
-    if _xdotool_ready():
-        try:
-            off = page.evaluate(
-                "() => ({l: window.screenX, t: window.screenY + (window.outerHeight - window.innerHeight)})"
-            )
-            sx = int(round(off["l"] + x))
-            sy = int(round(off["t"] + y))
-            subprocess.run(["xdotool", "mousemove", "--sync", str(sx - 20), str(sy - 8)], timeout=5, capture_output=True)
-            time.sleep(0.12)
-            subprocess.run(["xdotool", "mousemove", "--sync", str(sx), str(sy)], timeout=5, capture_output=True)
-            time.sleep(0.08)
-            subprocess.run(["xdotool", "click", "1"], timeout=5, capture_output=True)
-            return f"xdotool({sx},{sy})"
-        except Exception as e:
-            log("    [cuty] xdotool 失败，退回 CDP 鼠标:", str(e)[:80])
-    page.mouse.click(x, y, delay=80)
-    return f"cdp({x:.0f},{y:.0f})"
+    if not _xdotool_ready():
+        page.mouse.click(box["x"] + 22, box["y"] + box["height"] / 2, delay=80)
+        return "cdp-fallback"
+
+    pred_x = box["x"] + 22
+    pred_y = box["y"] + box["height"] / 2
+    off = page.evaluate(
+        "() => ({l: window.screenX || 0, t: (window.screenY || 0) + (window.outerHeight - window.innerHeight)})"
+    )
+    base_sx = off["l"] + pred_x
+    base_sy = off["t"] + pred_y
+
+    dx, dy = cal_cache.get("off", (0, 0))
+    candidates = [(dx, dy)] if "off" in cal_cache else []
+    # 候选偏移按离预估勾选框距离从近到远排序（保证命中的点在 iframe 内且尽量贴近勾选框）
+    offsets = [(0, 0)]
+    for ring in (8, 16, 24, 36, 52, 70):
+        for ox in (-ring, 0, ring):
+            for oy in (-ring, 0, ring):
+                offsets.append((ox, oy))
+    for c in offsets:
+        if c not in candidates:
+            candidates.append(c)
+
+    found = None
+    for ox, oy in candidates:
+        sx = int(round(base_sx + ox))
+        sy = int(round(base_sy + oy))
+        _xdotool(["mousemove", "--sync", str(sx), str(sy)])
+        time.sleep(0.06)
+        if _ts_hovered(page):
+            found = (ox, oy, sx, sy)
+            break
+
+    if not found:
+        cal_cache.pop("off", None)
+        raise RuntimeError(f"鼠标扫描未命中 Turnstile iframe hover（预估屏幕点 {base_sx:.0f},{base_sy:.0f}）")
+
+    ox, oy, cx, cy = found
+    cal_cache["off"] = (ox, oy)
+    _xdotool(["mousemove", "--sync", str(cx - 5), str(cy - 2)])
+    time.sleep(0.08)
+    _xdotool(["mousemove", "--sync", str(cx), str(cy)])
+    time.sleep(0.1)
+    _xdotool(["click", "1"])
+    return f"xdotool-cal({cx},{cy},off={ox},{oy})"
 
 
 INSECURE_JS = """
@@ -559,6 +603,7 @@ def browser_gate_cutty(ctx, start_url, reward=24, timeout_s=300):
     ts_stage_since = time.time()
     captcha_reloads = 0
     last_box_diag = 0.0
+    cal_cache = {}
     last_stage = ""
     attempts = 0
     t0 = time.time()
@@ -781,11 +826,7 @@ def browser_gate_cutty(ctx, start_url, reward=24, timeout_s=300):
                                             src_host = ""
                                         break
                             if box:
-                                # 系统级真实鼠标点击（X11 xdotool，无 xdotool 环境退回 CDP 鼠标）
-                                import random as _rnd
-                                x_rel = 22 + _rnd.uniform(-2, 2)
-                                y_rel = box["height"] / 2 + _rnd.uniform(-1, 1)
-                                way = gui_click(page, box["x"] + x_rel, box["y"] + y_rel)
+                                way = calibrated_gui_click(page, box, cal_cache)
                                 ts_clicks += 1
                                 log(f"    [cuty] 点 Turnstile 勾选框（第 {ts_clicks} 次，{way}）"
                                     f" iframe={src_host} box=({box['x']:.0f},{box['y']:.0f},{box['width']:.0f}x{box['height']:.0f})")
