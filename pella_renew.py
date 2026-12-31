@@ -42,42 +42,52 @@ UTC = dt.timezone.utc
 LAST_DETAILED_ERR = ""
 
 # Playwright evaluate 直接支持 async 函数并 await 返回值（函数第一个参数是传入的 id）
-FETCH_DETAILED_JS = """
-async (id) => {
+# Playwright 下不再依赖 window.Clerk（pella 前端把 Clerk 打包在 React 内，window.Clerk 常是 undefined）。
+# 主路径：监听 context 网络响应，直接拿页面自己请求 /server/detailed 返回的 JSON。
+DETAIL_STORE = {"seq": 0, "data": None, "last_status": 0, "err": ""}
+_CTX = None
+
+
+def _attach_detail_listener(ctx):
+    """绑定 /server/detailed 响应捕获（每个 context 只绑一次）。"""
+    if getattr(ctx, "_detail_bound", False):
+        return
+    ctx._detail_bound = True
+
+    def _on_resp(resp):
+        try:
+            url = resp.url or ""
+            if "api.pella.app/server/detailed" not in url:
+                return
+            q = urllib.parse.parse_qs(urllib.parse.urlsplit(url).query)
+            rid = (q.get("id") or [""])[0]
+            if rid and rid != SERVER_ID:
+                return
+            DETAIL_STORE["last_status"] = resp.status
+            if resp.status == 200 and resp.request.method == "GET":
+                data = resp.json()
+                if isinstance(data, dict) and (data.get("expiry") or "renew_links" in data):
+                    DETAIL_STORE["data"] = data
+                    DETAIL_STORE["seq"] += 1
+            else:
+                DETAIL_STORE["err"] = f"HTTP {resp.status}"
+        except Exception as e:
+            DETAIL_STORE["err"] = str(e)[:120]
+
+    ctx.on("response", _on_resp)
+
+
+# 兜底：从上下文 cookie 里取 __session（Clerk 会话 JWT），在页面内带 Bearer 请求 API。
+# 在页面里 fetch 的好处：自动走浏览器当前代理、且 Origin 就是 https://www.pella.app（不触发 CORS 拦截）。
+FETCH_BEARER_JS = """
+async ([id, tok]) => {
   try {
-    const deadline = Date.now() + 15000;
-    while (Date.now() < deadline) {
-      if (window.Clerk && window.Clerk.loaded && window.Clerk.session) break;
-      await new Promise(r => setTimeout(r, 500));
-    }
-    if (!window.Clerk) return 'ERR:no_clerk';
-    if (!window.Clerk.session) {
-      const c = window.Clerk;
-      const fapi = c.frontendApi || 'clerk.pella.app';
-      let fstat = 'ERR', fdiag = 'status=ERR';
-      try {
-        const fr = await fetch('https://' + fapi + '/v1/client', {credentials: 'include'});
-        let fb = await fr.text();
-        fb = fb.replace(/[A-Za-z0-9_-]{120,}/g, '<token>');
-        fstat = fr.status + ' ' + fb.slice(0, 160);
-        fdiag = 'status=' + fr.status;
-        let fj = null;
-        try { fj = JSON.parse(fb); } catch (e2) {}
-        if (fj && fj.response) {
-          fdiag += ' client_id=' + (fj.response.id || '?') + ' sessions=' + ((fj.response.sessions || []).length);
-        }
-      } catch (e) { fstat = 'ERR ' + e; fdiag = 'status=ERR ' + e; }
-      const diag = ['loaded=' + (c.loaded ? 1 : 0), 'fapi=' + fapi, 'probe=' + fdiag,
-                    'now=' + Math.floor(Date.now() / 1000), 'user=' + (c.user ? 1 : 0)].join(' ');
-      return 'ERR:no_session ' + diag + ' body=' + fstat;
-    }
-    const tok = await window.Clerk.session.getToken();
-    // 只带 Bearer，不带 credentials:'include'（api.pella.app 返回 ACAO:* 且无 allow-credentials）
     const r = await fetch('https://api.pella.app/server/detailed?id=' + encodeURIComponent(id), {
       headers: {'Authorization': 'Bearer ' + tok}
     });
-    return await r.text();
-  } catch (e) { return 'ERR:' + e; }
+    const txt = await r.text();
+    return JSON.stringify({status: r.status, body: txt.slice(0, 50000)});
+  } catch (e) { return JSON.stringify({status: 0, body: String(e)}); }
 }
 """
 
@@ -187,40 +197,90 @@ def mask_email(e):
 
 def _cookie_reason(msg):
     if not msg:
-        return "cookie 无效或已过期"
-    if "probe=status=401" in msg or "probe=status=403" in msg:
-        return "Clerk FAPI 拒了这个 __client token（401/403），token 已失效，需要重新登录后导出最新 __client"
-    if "no_clerk" in msg:
-        return "页面里没加载到 Clerk 脚本，无法取会话"
-    if "sessions=0" in msg:
-        return ("__client token 有效，但这个客户端上没有挂任何会话（会话被清掉/过期了）。"
-                "治本：仓库 Secrets 里配 PELLA_EMAIL + PELLA_PASSWORD 走邮箱密码登录，脚本自己登录、不再依赖 cookie；"
-                "或在 pella 上重新登录后重新导出 __client（但还会再过期）")
-    if "no_session" in msg and "sessions=" in msg:
-        return "客户端上挂着会话，但页面没绑上（多半缺 __session），需要连 __session 一起导出"
-    if "no_session" in msg:
-        return "Clerk 不认这份 __client，需要重新登录后导出最新 __client"
-    return "取不到 /server/detailed：" + msg[:80]
+        return "读不到服务器数据（页面已登录，但没捕获到 /server/detailed）"
+    if "HTTP 401" in msg or "HTTP 403" in msg:
+        return f"api.pella.app 拒绝了会话（{msg}），登录态失效，需要重新登录或更新 __client"
+    if "未登录" in msg or "no_session_cookie" in msg:
+        return "浏览器里没有登录会话（无 __session），cookie 已失效或导出的 __client 所在客户端无会话"
+    return "读取 /server/detailed 失败：" + msg[:160]
 
 
-def get_detailed(page, timeout=60):
-    global LAST_DETAILED_ERR
-    end = time.time() + timeout
-    last = ""
-    while time.time() < end:
+def _get_session_jwt(ctx):
+    """从浏览器上下文里取 __session cookie 值（httpOnly 也能读）。"""
+    try:
+        cands = []
+        for c in ctx.cookies():
+            if c.get("name") == "__session" and c.get("value"):
+                cands.append(c)
+        if not cands:
+            return ""
+        # 取有效期最晚的那个（当前活跃会话）
+        cands.sort(key=lambda c: c.get("expires", 0) or 0, reverse=True)
+        return cands[0]["value"]
+    except Exception:
+        return ""
+
+
+def _fetch_with_session_cookie(ctx):
+    tok = _get_session_jwt(ctx)
+    if not tok:
+        return None, "no_session_cookie（上下文里没有 __session cookie）"
+    for host_page in [p for p in ctx.pages if not p.is_closed() and "pella.app" in (p.url or "")][:1] or []:
         try:
-            out = page.evaluate(FETCH_DETAILED_JS, SERVER_ID)
+            raw = host_page.evaluate(FETCH_BEARER_JS, [SERVER_ID, tok])
+            obj = json.loads(raw)
+            status = obj.get("status")
+            body = obj.get("body", "")
+            if status == 200:
+                data = json.loads(body)
+                if isinstance(data, dict) and (data.get("expiry") or "renew_links" in data):
+                    DETAIL_STORE["data"] = data
+                    DETAIL_STORE["seq"] += 1
+                    return data, ""
+            return None, f"HTTP {status} {body[:120]}"
         except Exception as e:
-            out = "ERR:" + str(e)[:160]
-        last = out or ""
-        if last and not last.startswith("ERR"):
-            try:
-                return json.loads(last)
-            except Exception:
-                pass
-        page.wait_for_timeout(2000)
-    LAST_DETAILED_ERR = last
-    log("      拿不到 /server/detailed:", str(last)[:240])
+            return None, str(e)[:140]
+    return None, "没有可用来发请求的 pella.app 标签页"
+
+
+def get_detailed(page, timeout=60, ctx=None, do_reload=True):
+    """优先等页面自己请求 /server/detailed 时捕获响应；拿不到再用 __session cookie 兜底。"""
+    global LAST_DETAILED_ERR
+    if ctx is None:
+        ctx = _CTX
+    n0 = DETAIL_STORE["seq"]
+    err = ""
+
+    if do_reload and page is not None:
+        try:
+            u = page.url or ""
+            if u.startswith("https://www.pella.app/"):
+                page.reload(wait_until="domcontentloaded", timeout=45000)
+            else:
+                page.goto(SERVER_URL, wait_until="domcontentloaded", timeout=45000)
+        except Exception as e:
+            log("      刷新服务器页异常（继续等网络响应）:", str(e)[:100])
+
+    end = time.time() + timeout
+    last_cookie_try = 0.0
+    while time.time() < end:
+        if DETAIL_STORE["seq"] > n0 and DETAIL_STORE["data"]:
+            return DETAIL_STORE["data"]
+        # 10 秒还没捕获到页面的新请求，尝试用 __session 直接拉一次
+        now = time.time()
+        if ctx is not None and now - last_cookie_try >= 10:
+            last_cookie_try = now
+            d, cerr = _fetch_with_session_cookie(ctx)
+            if d:
+                return d
+            if cerr:
+                err = cerr
+        page.wait_for_timeout(1000) if page is not None else time.sleep(1)
+
+    if DETAIL_STORE["err"] and not err:
+        err = DETAIL_STORE["err"]
+    LAST_DETAILED_ERR = err
+    log("      拿不到 /server/detailed:", err[:240] or "超时未捕获")
     return None
 
 
@@ -824,6 +884,9 @@ def main():
                     })
                 if cookies:
                     ctx.add_cookies(cookies)
+            global _CTX
+            _CTX = ctx
+            _attach_detail_listener(ctx)
             page = ctx.new_page()
             if use_email:
                 if not login_by_email(page):
