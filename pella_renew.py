@@ -16,8 +16,6 @@
 import datetime as dt
 import json
 import os
-import shutil
-import subprocess
 import sys
 import time
 import urllib.parse
@@ -465,92 +463,6 @@ def click_restart(page):
 
 # ---------------------------------------------------------------- Patchright 原生门禁
 
-def _xdotool_ready():
-    return sys.platform.startswith("linux") and bool(shutil.which("xdotool")) and bool(os.environ.get("DISPLAY"))
-
-
-def _xdotool(args):
-    r = subprocess.run(["xdotool"] + args, timeout=5, capture_output=True, text=True)
-    if r.returncode != 0:
-        raise RuntimeError(f"xdotool {' '.join(args[:2])} 返回码 {r.returncode}: {(r.stderr or '').strip()[:100]}")
-    return r
-
-
-def _ts_hovered(page):
-    try:
-        return bool(page.evaluate(
-            "() => { const f = document.querySelector('iframe[src*=\"challenges.cloudflare.com\"]'); return f ? f.matches(':hover') : false; }"
-        ))
-    except Exception:
-        return False
-
-
-def calibrated_gui_click(page, box, cal_cache):
-    """先用 xdotool 移动鼠标并用 iframe :hover 闭环校准坐标偏移，再点复选框中心。
-
-    避免 xvfb + viewport 模拟下 window.screenX/outerHeight 估算偏差导致点在框外。
-    """
-    page.bring_to_front()
-    if not _xdotool_ready():
-        page.mouse.click(box["x"] + 22, box["y"] + box["height"] / 2, delay=80)
-        return "cdp-fallback"
-
-    pred_x = box["x"] + 22
-    pred_y = box["y"] + box["height"] / 2
-    off = page.evaluate(
-        "() => ({l: window.screenX || 0, t: (window.screenY || 0) + (window.outerHeight - window.innerHeight)})"
-    )
-    base_sx = off["l"] + pred_x
-    base_sy = off["t"] + pred_y
-
-    dx, dy = cal_cache.get("off", (0, 0))
-    candidates = [(dx, dy)] if "off" in cal_cache else []
-    # 候选偏移按离预估勾选框距离从近到远排序（保证命中的点在 iframe 内且尽量贴近勾选框）
-    offsets = [(0, 0)]
-    for ring in (8, 16, 24, 36, 52, 70):
-        for ox in (-ring, 0, ring):
-            for oy in (-ring, 0, ring):
-                offsets.append((ox, oy))
-    for c in offsets:
-        if c not in candidates:
-            candidates.append(c)
-
-    found = None
-    for ox, oy in candidates:
-        sx = int(round(base_sx + ox))
-        sy = int(round(base_sy + oy))
-        _xdotool(["mousemove", "--sync", str(sx), str(sy)])
-        time.sleep(0.06)
-        if _ts_hovered(page):
-            found = (ox, oy, sx, sy)
-            break
-
-    if not found:
-        # 全窗口网格兜底扫描（不依赖任何窗口偏移公式，直接在屏幕上找 iframe 区域）
-        for sy in range(200, 900, 35):
-            for sx in (240, 290, 340, 420):
-                _xdotool(["mousemove", "--sync", str(sx), str(sy)])
-                time.sleep(0.04)
-                if _ts_hovered(page):
-                    # 以该点为基准继续向左找框内偏左位置（尽量靠近勾选框）
-                    found = (int(sx - base_sx), int(sy - base_sy), sx, sy)
-                    break
-            if found:
-                break
-
-    if not found:
-        cal_cache.pop("off", None)
-        raise RuntimeError(f"鼠标扫描未命中 Turnstile iframe hover（预估屏幕点 {base_sx:.0f},{base_sy:.0f}）")
-    ox, oy, cx, cy = found
-    cal_cache["off"] = (ox, oy)
-    _xdotool(["mousemove", "--sync", str(cx - 5), str(cy - 2)])
-    time.sleep(0.08)
-    _xdotool(["mousemove", "--sync", str(cx), str(cy)])
-    time.sleep(0.1)
-    _xdotool(["click", "1"])
-    return f"xdotool-cal({cx},{cy},off={ox},{oy})"
-
-
 INSECURE_JS = """
 () => {
     const els = document.querySelectorAll('button, a, input[type=button], input[type=submit], [role=button]');
@@ -615,7 +527,6 @@ def browser_gate_cutty(ctx, start_url, reward=24, timeout_s=300):
     ts_stage_since = time.time()
     captcha_reloads = 0
     last_box_diag = 0.0
-    cal_cache = {}
     last_stage = ""
     attempts = 0
     t0 = time.time()
@@ -838,7 +749,12 @@ def browser_gate_cutty(ctx, start_url, reward=24, timeout_s=300):
                                             src_host = ""
                                         break
                             if box:
-                                way = calibrated_gui_click(page, box, cal_cache)
+                                # 精准点 Turnstile iframe 勾选框中心（对齐参考仓的 CDP 鼠标点击，稳定快速）
+                                cx = box["x"] + 22
+                                cy = box["y"] + box["height"] / 2
+                                page.mouse.move(cx, cy, steps=4)
+                                page.mouse.click(cx, cy, delay=80)
+                                way = f"mouse({cx:.0f},{cy:.0f})"
                                 ts_clicks += 1
                                 log(f"    [cuty] 点 Turnstile 勾选框（第 {ts_clicks} 次，{way}）"
                                     f" iframe={src_host} box=({box['x']:.0f},{box['y']:.0f},{box['width']:.0f}x{box['height']:.0f})")
