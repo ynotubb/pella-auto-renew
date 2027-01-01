@@ -486,7 +486,8 @@ GATE_STATE_JS = """
         disabled: bt ? (bt.disabled || bt.getAttribute('aria-disabled') === 'true') : true,
         text: bt ? (bt.innerText || '').replace(/\\s+/g, ' ').trim().slice(0, 50) : '',
         ladder: root ? (root.dataset.ladderState || '') : '',
-        token: inp ? (inp.value || '').length : 0
+        token: inp ? (inp.value || '').length : 0,
+        captcha: (document.querySelector('[data-captcha]') ? (document.querySelector('[data-captcha]').dataset.captcha || '') : '')
     };
 }
 """
@@ -745,7 +746,10 @@ def browser_gate_cutty(ctx, start_url, reward=24, timeout_s=300):
                         page.wait_for_timeout(4000)
                         continue
 
-                    if ts_clicks < 20 and (now - last_ts_click) >= 8:
+                    # 参考仓实证：Turnstile 对快速连点会判罚锁死。点击节流收紧为
+                    # 间隔 >=22s、单页 <=5 次，且只在 unsolved/interactive 状态点，其余状态等它变。
+                    cap_state = info.get("captcha", "")
+                    if ts_clicks < 5 and (now - last_ts_click) >= 22 and cap_state in ("unsolved", "interactive", ""):
                         # 先把节流时间更新为当前，任何点击异常都不会造成紧接着连点
                         last_ts_click = now
                         try:
@@ -788,7 +792,7 @@ def browser_gate_cutty(ctx, start_url, reward=24, timeout_s=300):
                                 page.mouse.click(cx, cy, delay=80)
                                 way = f"mouse({cx:.0f},{cy:.0f})"
                                 ts_clicks += 1
-                                log(f"    [cuty] 点 Turnstile 勾选框（第 {ts_clicks} 次，{way}）"
+                                log(f"    [cuty] 点 Turnstile 勾选框（第 {ts_clicks} 次，state={cap_state}，{way}）"
                                     f" iframe={src_host} box=({box['x']:.0f},{box['y']:.0f},{box['width']:.0f}x{box['height']:.0f})")
                         except Exception as e:
                             log("    [cuty] Turnstile 点击异常:", str(e)[:80])
