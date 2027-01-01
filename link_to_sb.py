@@ -157,11 +157,17 @@ def outbound_from_link(link):
     if scheme == "trojan":
         out = {"type": "trojan", "tag": "proxy", "server": host, "server_port": p.port or 443,
                PW: urllib.parse.unquote(p.username or "")}
-        tls = _tls({"security": "tls", "sni": q.get("sni") or q.get("peer") or host,
+        # 兼容 type=ws / type=grpc（CDN Trojan 常见 Trojan-over-WS，漏掉 transport 会让对方回 HTTP 400 明文页）
+        tls = _tls({"security": q.get("security") or "tls", "sni": q.get("sni") or q.get("peer") or host,
                     "insecure": q.get("allowInsecure") or q.get("insecure") or "0",
                     "fp": q.get("fp") or "chrome"}, host, True)
         if tls:
             out["tls"] = tls
+        tr = _transport(q)
+        if tr:
+            out["transport"] = tr
+        if q.get("flow"):
+            out["flow"] = q["flow"]
         return out
     if scheme == "tuic":
         u = urllib.parse.unquote(p.username or "")
@@ -238,6 +244,8 @@ def summary(outbound):
         parts.append("flow=" + str(outbound["flow"]))
     if outbound.get("server_ports"):
         parts.append("mport=" + ",".join(outbound["server_ports"]))
+    if outbound.get("server_name") or (outbound.get("tls") or {}).get("server_name"):
+        parts.append("sni=" + str((outbound.get("tls") or {}).get("server_name")))
     return " ".join(parts)
 
 
