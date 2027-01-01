@@ -875,23 +875,9 @@ def run(page, ctx, use_email):
         return 0, False
     log(f"      复核通过：仍有 {len(cuty_links)} 条未领 cuty 链接")
 
-    # 服务器没在跑先点 START 拉起
-    if (st.get("status") or "").lower() != "running":
-        log(f"      状态 {st.get('status')}，先点 START 拉起来")
-        if click_start(page):
-            deadline = time.time() + 90
-            while time.time() < deadline:
-                page.wait_for_timeout(10000)
-                s_now = get_detailed(page, 30)
-                if s_now and (s_now.get("status") or "").lower() == "running":
-                    st = s_now
-                    expiry0 = st.get("expiry", expiry0)
-                    log(f"      已起来: running | 到期(UTC): {expiry0} | {human_left(expiry0)}")
-                    break
-            else:
-                log("      等了 90 秒还没起来，继续走续期流程")
+    # 注意顺序：不在领 cuty 之前点 START——服务器过期后必须先把时长续上才有权限 START。
+    # START 逻辑放在门禁跑完并回读 expiry 之后（见下方 [3/4] 段）。
 
-    # 逐条刷 cuty；判成功以回读 expiry 是否增长为准（hostrix 口径：失败则整体 exit 1）
     log("[2/4] 开始刷 cuty 门禁")
     success_n = 0
     failed_action = False
@@ -941,7 +927,52 @@ def run(page, ctx, use_email):
         pass
 
     restart_note = ""
-    if added_any and (st_after.get("status") or "") == "running":
+    cur_status = (st_after.get("status") or "").lower()
+    if cur_status != "running":
+        # 已先走完 cuty；只有到期时间还没到未来/已续上时才值得 START（纯过期未续上点 START 无权限）
+        has_time = False
+        try:
+            has_time = parse_expiry(expiry1) > dt.datetime.now(UTC)
+        except Exception:
+            pass
+        if added_any or has_time:
+            try:
+                page.goto(SERVER_URL, wait_until="domcontentloaded", timeout=45000)
+                page.wait_for_timeout(4000)
+            except Exception:
+                pass
+            log(f"      cuty 流程结束，状态 {st_after.get('status')}，现在点 START 拉起...")
+            clicked = False
+            for _ in range(3):
+                if click_start(page):
+                    clicked = True
+                    break
+                page.wait_for_timeout(3000)
+            if clicked:
+                deadline = time.time() + 90
+                while time.time() < deadline:
+                    page.wait_for_timeout(10000)
+                    s_now = get_detailed(page, 30)
+                    if s_now and (s_now.get("status") or "").lower() == "running":
+                        st_after = s_now
+                        expiry1 = st_after.get("expiry", expiry1)
+                        log(f"      START 成功，已恢复 running | 到期(UTC): {expiry1}")
+                        break
+                else:
+                    st_now = get_detailed(page, 15)
+                    if st_now:
+                        st_after = st_now
+                    log(f"      等了 90 秒状态为 {st_after.get('status')}，未变成 running")
+                restart_note = ("▶️ 已点 START，服务器已恢复 running。"
+                                if (st_after.get("status") or "").lower() == "running"
+                                else "⚠️ 已点 START，但服务器仍未变为 running，可能需要去面板手动处理。")
+            else:
+                restart_note = "⚠️ 没找到 START 按钮，需要手动启动。"
+        else:
+            log(f"      服务器仍已过期（状态 {st_after.get('status')}），跳过 START")
+            restart_note = "⏸️ 服务器仍处过期状态，未点 START（需先续上时长）。"
+
+    elif added_any and cur_status == "running":
         try:
             page.goto(SERVER_URL, wait_until="domcontentloaded", timeout=45000)
             page.wait_for_timeout(4000)
