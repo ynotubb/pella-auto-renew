@@ -715,7 +715,7 @@ def browser_gate_cutty(ctx, start_url, reward=24, timeout_s=300):
                         page.wait_for_timeout(4000)
                         continue
 
-                    # B) Turnstile iframe 不存在 / box 取不到：打诊断日志，25s 仍没挂载则刷新
+                    # B) Turnstile iframe 不存在 / box 取不到：打诊断日志，30s 仍没挂载则刷新
                     has_ts_iframe = False
                     try:
                         has_ts_iframe = len(page.query_selector_all('iframe[src*="challenges.cloudflare.com"]')) > 0
@@ -730,7 +730,8 @@ def browser_gate_cutty(ctx, start_url, reward=24, timeout_s=300):
                         except Exception as e:
                             log("    [cuty] 读取 iframe 列表异常:", str(e)[:80])
 
-                    if (not has_ts_iframe and now2 - ts_stage_since > 25 and captcha_reloads < 5) or (
+                    # CF 盾挑战冷启动：首次进入 captcha 阶段给足 30 秒（超过才刷新换会话），避免误杀慢加载
+                    if (not has_ts_iframe and now2 - ts_stage_since > 30 and captcha_reloads < 5) or (
                         now2 - ts_stage_since > 75 and captcha_reloads < 3
                     ):
                         captcha_reloads += 1
