@@ -495,6 +495,36 @@ SUBMIT_JS = "() => document.querySelector('#submit-button').click()"
 FORMSUBMIT_JS = "() => { const b = document.querySelector('#submit-button'); if (b && b.form) b.form.requestSubmit(b); else if (b) b.click(); }"
 RENEW_MARKER = "pella.app/renew/"  # 续期页 URL 特征（测试时可指向本地模拟页）
 
+# CI 无 GPU，WebGL 会暴露 SwiftShader——这是 Turnstile 判定机器人最重的信号之一。
+# 用 init script 覆盖到所有 frame（含 Turnstile iframe 内部采集点），伪装成真实独显。
+WEBGL_SPOOF_JS = """
+(() => {
+    const VENDOR = 'Google Inc. (NVIDIA)';
+    const RENDERER = 'ANGLE (NVIDIA, NVIDIA GeForce RTX 3060 (0x00002503) Direct3D11 vs_5_0 ps_5_0, D3D11)';
+    const patch = (Ctor) => {
+        if (!Ctor || !Ctor.prototype || !Ctor.prototype.getParameter) return;
+        const origGet = Ctor.prototype.getParameter;
+        const origExt = Ctor.prototype.getExtension;
+        Ctor.prototype.getParameter = function (p) {
+            if (p === 0x1F00) return VENDOR;          // VENDOR
+            if (p === 0x1F01) return RENDERER;        // RENDERER
+            if (p === 0x9245) return VENDOR;          // UNMASKED_VENDOR_WEBGL
+            if (p === 0x9246) return RENDERER;        // UNMASKED_RENDERER_WEBGL
+            return origGet.call(this, p);
+        };
+        // 保证 WEBGL_debug_renderer_info 扩展「存在」，与上面的参数保持一致，避免矛盾指纹
+        Ctor.prototype.getExtension = function (name) {
+            if (name === 'WEBGL_debug_renderer_info') {
+                return { UNMASKED_VENDOR_WEBGL: 0x9245, UNMASKED_RENDERER_WEBGL: 0x9246 };
+            }
+            return origExt.call(this, name);
+        };
+    };
+    patch(window.WebGLRenderingContext);
+    patch(window.WebGL2RenderingContext);
+})();
+"""
+
 
 def browser_gate_cutty(ctx, start_url, reward=24, timeout_s=300):
     """Patchright 跑原生 cuty 三页门禁，不拦截广告/vhit 脚本。
@@ -1032,7 +1062,11 @@ def main():
 
     launch_kw = {
         "headless": os.environ.get("HEADLESS") == "1",
-        "args": ["--disable-blink-features=AutomationControlled", "--window-size=1280,800"],
+        "args": [
+            "--disable-blink-features=AutomationControlled",
+            "--window-size=1920,1080",
+            "--disable-dev-shm-usage",
+        ],
     }
     if proxy_url:
         launch_kw["proxy"] = {"server": proxy_url}
@@ -1041,7 +1075,16 @@ def main():
     with sync_playwright() as pw:
         b = pw.chromium.launch(**launch_kw)
         try:
-            ctx = b.new_context(viewport=None, locale="zh-CN")
+            ctx = b.new_context(
+                viewport=None,
+                locale="en-US",
+                timezone_id="America/New_York",
+            )
+            # WebGL 伪装注入到所有 frame（Turnstile 在 iframe 内采集 GPU 指纹）
+            try:
+                ctx.add_init_script(WEBGL_SPOOF_JS)
+            except Exception as e:
+                log("      WebGL 伪装注入失败（不影响主流程）:", str(e)[:80])
             if not use_email:
                 cookies = []
                 for k, v in parse_cookies(os.environ.get("PELLA_COOKIE", "")).items():
