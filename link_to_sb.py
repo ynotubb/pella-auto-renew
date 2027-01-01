@@ -48,8 +48,18 @@ def _tls(q, default_sni, allow_utls=False):
 def _transport(q):
     typ = (q.get("type") or "tcp").lower()
     if typ == "ws":
+        import re as _re
         path = q.get("path") or "/"
         tr = {"type": "ws", "path": path}
+        # 关键：分享链接里的 path=/xxx?ed=2560 要把 ed 拆成独立 early-data 字段。
+        # 直接把 "?ed=..." 留在 ws.path 里会让 sing-box 走普通 WS 握手（不带 Sec-WebSocket-Protocol），
+        # Argo/Worker 网关会直接回 404（日志：unexpected HTTP response status: 404）。
+        m = _re.search(r"\?ed=(\d+)", path)
+        if m:
+            clean_path = _re.sub(r"\?ed=\d+", "", path) or "/"
+            tr["path"] = clean_path
+            tr["max_early_data"] = int(m.group(1))
+            tr["early_data_header_name"] = "Sec-WebSocket-Protocol"
         if q.get("host"):
             tr["headers"] = {"Host": q["host"]}
         return tr
