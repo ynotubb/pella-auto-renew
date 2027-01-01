@@ -222,10 +222,15 @@ class SingboxProxy:
         except Exception:
             pass
 
+        log_tail = self._log_tail(log_path) or "(空)"
+        hint = ""
+        if any(code in log_tail for code in ("status: 530", "status: 502", "status: 503")):
+            hint = ("\n提示：节点域名已连通 Cloudflare，但返回 5xx（530/1033 多为 Argo 隧道源站离线）。"
+                    "这属于节点上游隧道故障/重启中，不是本脚本配置问题——稍后重试或换 NODE_LINK。")
         detail = [
             "查 IP 站全失败：" + "; ".join(ip_errs),
             f"pella.app 经 HTTP 代理也不通：{err_p}",
-            f"sing-box 日志尾部：\n{self._log_tail(log_path) or '(空)'}",
+            f"sing-box 日志尾部：\n{log_tail}" + hint,
         ]
         return False, "\n".join(detail)
 
