@@ -414,17 +414,19 @@ def login_by_email(page):
 # ---------------------------------------------------------------- 服务器控制
 
 START_JS = """
-var els = document.querySelectorAll('button, a, [role=button], input[type=button], input[type=submit]');
-for (var i = 0; i < els.length; i++) {
-    var t = ((els[i].textContent || '') + ' ' + (els[i].getAttribute('aria-label') || '')
-             + ' ' + (els[i].value || '')).replace(/\\s+/g, ' ').trim().toLowerCase();
-    if (/^start\\b/.test(t)) {
-        els[i].scrollIntoView({block: 'center'});
-        els[i].click();
-        return true;
+() => {
+    const els = document.querySelectorAll('button, a, [role=button], input[type=button], input[type=submit]');
+    for (const el of els) {
+        const t = ((el.textContent || '') + ' ' + (el.getAttribute('aria-label') || '')
+                   + ' ' + (el.value || '')).replace(/\\s+/g, ' ').trim().toLowerCase();
+        if (/^start\\b/.test(t)) {
+            el.scrollIntoView({block: 'center'});
+            el.click();
+            return true;
+        }
     }
+    return false;
 }
-return false;
 """
 
 
