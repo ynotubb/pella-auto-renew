@@ -476,6 +476,63 @@ INSECURE_JS = """
 }
 """
 
+# 假验证弹窗识别（hostrix 会话实证）：Cuty 会弹 `CONFIRM YOU ARE NOT A ROBOT` 假弹窗，
+# 底部是带撇号的 `I'm not a robot`（与主按钮 `I am not a robot` 不同）。
+# 点它 -> 弹广告页 -> 关掉广告标签、切回 Cuty 主窗口即放行。
+# 只在含假弹窗文案的容器里找目标，避免误碰主提交按钮；返回 true 时给目标打
+# data-hx-fake-btn 标记，供调用方用 query_selector 取坐标。
+FAKE_MODAL_JS = """
+() => {
+    document.querySelectorAll('[data-hx-fake-btn]').forEach(e => e.removeAttribute('data-hx-fake-btn'));
+    const vis = (el) => {
+        const r = el.getBoundingClientRect();
+        const st = getComputedStyle(el);
+        return r.width > 20 && r.height > 10 && st.display !== 'none' && st.visibility !== 'hidden';
+    };
+    const norm = (s) => (s || '').replace(/[‘’]/g, "'").replace(/\\s+/g, ' ').trim().toLowerCase();
+    const all = Array.from(document.querySelectorAll('body *')).filter(el => {
+        const tx = norm(el.innerText || '');
+        return tx.indexOf('confirm you are not a robot') >= 0;
+    });
+    let target = null;
+    for (const el of document.querySelectorAll('button, a, [role="button"], div, span, p')) {
+        if (el.id === 'submit-button' || !vis(el)) continue;
+        const tx = norm(el.innerText);
+        if (tx !== "i'm not a robot" && tx !== 'i am not a robot') continue;
+        if (tx === 'i am not a robot' && !all.length) continue;  // 无假弹窗文案时不碰主按钮
+        const childSame = Array.from(el.children || []).some(c => norm(c.innerText) === tx);
+        if (childSame) continue;
+        let anc = el, inModal = false;
+        for (let i = 0; i < 8 && anc; i++, anc = anc.parentElement) {
+            const at = (anc.innerText || '').toLowerCase();
+            if (at.indexOf('confirm you are not a robot') >= 0 || at.indexOf('click the button') >= 0) { inModal = true; break; }
+        }
+        if (inModal || tx === "i'm not a robot") { target = el; if (inModal && el.matches('button, a, [role="button"]')) break; }
+    }
+    if (!target) return false;
+    target.setAttribute('data-hx-fake-btn', '1');
+    return true;
+}
+"""
+
+# Turnstile 主世界回调记录器：wrap captchaWidget*，把 beforeInteractive/errorCallback 等
+# 事件记到 meta#hx-ts-ev，用于抓 errorCallback 的真实错误码（data-captcha=interactive 是陷阱状态）。
+TS_HOOK_JS = """
+() => {
+    if (document.getElementById('hx-ts-hook-script')) return true;
+    const s = document.createElement('script');
+    s.id = 'hx-ts-hook-script';
+    s.textContent = `(function(){
+      if (window.__hxTsHook) return; window.__hxTsHook = true; window.__hxTsEv = [];
+      function wrap(){\n        try {\n          Object.getOwnPropertyNames(window).forEach(function(k){\n            if (k.indexOf('captchaWidget') === 0 && !window[k+'__hxw'] && typeof window[k] === 'function') {\n              var fn = window[k];\n              var w = function(){\n                try { window.__hxTsEv.push(k.replace('captchaWidget','w') + '=' + String(arguments[0] || 'ok').slice(0,40)); } catch(e){}
+                return fn.apply(this, arguments);
+              };
+              try { window[k+'__hxw'] = 1; window[k] = w; } catch(e){}
+            }\n          });\n        } catch(e){}\n      }\n      wrap(); setInterval(wrap, 300);\n      setInterval(function(){\n        try {\n          var m = document.getElementById('hx-ts-ev');\n          if (!m) { m = document.createElement('meta'); m.id = 'hx-ts-ev'; document.head.appendChild(m); }\n          m.setAttribute('content', JSON.stringify(window.__hxTsEv.slice(-12)));\n        } catch(e){}\n      }, 1000);\n    })();`;
+    (document.head || document.documentElement).appendChild(s)
+}
+"""
+
 GATE_STATE_JS = """
 () => {
     const root = document.querySelector('[data-ladder]');
@@ -604,6 +661,10 @@ def browser_gate_cutty(ctx, start_url, reward=24, timeout_s=300):
     last_box_diag = 0.0
     last_stage = ""
     attempts = 0
+    last_fake_click = 0.0
+    fake_clicks = 0
+    ts_hook_on = False
+    last_ev_seen = ""
     t0 = time.time()
     try:
         pg.goto(start_url, wait_until="domcontentloaded", timeout=60000)
@@ -705,6 +766,10 @@ def browser_gate_cutty(ctx, start_url, reward=24, timeout_s=300):
                 if ref == "captcha":
                     ts_stage_since = time.time()
                     ts_clicks = 0
+                    fake_clicks = 0
+                    last_fake_click = 0.0
+                    ts_hook_on = False
+                    last_ev_seen = ""
             now = time.time()
             if int(now - t0) % 10 < 2:
                 pu = urllib.parse.urlsplit(u)
@@ -734,6 +799,81 @@ def browser_gate_cutty(ctx, start_url, reward=24, timeout_s=300):
                         log("    [cuty] 重开仍失败:", str(e)[:100])
                 page.wait_for_timeout(1000)
                 continue
+
+            # 假验证弹窗优先处理（hostrix 会话实证）：点弹窗底部 I'm not a robot -> 弹广告 -> 关广告回主窗口即放行
+            if now - last_fake_click >= 20 and fake_clicks < 6:
+                found_fake = None
+                try:
+                    frames = page.frames
+                except Exception:
+                    frames = [page]
+                for fr in frames:
+                    try:
+                        if fr.evaluate(FAKE_MODAL_JS):
+                            h = fr.query_selector('[data-hx-fake-btn="1"]')
+                            box = h.bounding_box() if h else None
+                            if box and box["width"] > 20 and box["height"] > 10:
+                                found_fake = box
+                                break
+                    except Exception:
+                        continue
+                if found_fake:
+                    last_fake_click = now
+                    fake_clicks += 1
+                    try:
+                        page.bring_to_front()
+                    except Exception:
+                        pass
+                    cx = found_fake["x"] + found_fake["width"] / 2
+                    cy = found_fake["y"] + found_fake["height"] / 2
+                    if (os.name == "nt" and os.environ.get("PELLA_FORCE_CDP_CLICK") != "1"
+                            and win_gui_click(page, cx, cy)):
+                        way = f"gui({cx:.0f},{cy:.0f})"
+                    else:
+                        page.mouse.move(cx, cy, steps=4)
+                        page.mouse.click(cx, cy, delay=90)
+                        way = f"mouse({cx:.0f},{cy:.0f})"
+                    log(f"    [cuty] 命中假验证弹窗，点底部 I'm not a robot（第 {fake_clicks} 次，{way}）")
+                    page.wait_for_timeout(2500)
+                    # 关掉弹出的广告标签，切回 Cuty 主窗口
+                    for other in list(ctx.pages):
+                        try:
+                            if (other is not page and not other.is_closed()
+                                    and "pella.app/renew/" not in (other.url or "")
+                                    and "www.pella.app/server/" not in (other.url or "")):
+                                other.close()
+                        except Exception:
+                            pass
+                    try:
+                        if page.is_closed():
+                            cands = [p for p in ctx.pages if not p.is_closed()
+                                     and ("cuttty.com" in (p.url or "") or "cuty.io" in (p.url or ""))]
+                            if cands:
+                                pg = cands[0]
+                                page = pg
+                        page.bring_to_front()
+                    except Exception:
+                        pass
+                    page.wait_for_timeout(2000)
+                    continue
+
+            # Turnstile 主世界回调记录（区分 beforeInteractive / errorCallback，抓真实错误码；
+            # data-captcha=interactive 是陷阱状态，errorCallback 也会置成它）
+            if ref == "captcha":
+                if not ts_hook_on:
+                    try:
+                        ts_hook_on = bool(page.evaluate(TS_HOOK_JS))
+                    except Exception:
+                        pass
+                try:
+                    ev_raw = page.evaluate(
+                        "() => { const m=document.getElementById('hx-ts-ev'); return m?m.getAttribute('content'):''; }"
+                    ) or ""
+                    if ev_raw and ev_raw != last_ev_seen:
+                        last_ev_seen = ev_raw
+                        log(f"    [cuty][ts-callback] {ev_raw[:300]}")
+                except Exception:
+                    pass
 
             # 等 ladder 解锁；Turnstile 未出 token 时精准点它的 iframe 勾选框（绝不误点广告 iframe）
             if info["disabled"] or (ref == "captcha" and info["token"] < 50):
