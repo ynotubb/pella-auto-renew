@@ -12,6 +12,13 @@ import os
 import pathlib
 import sys
 
+# Windows 控制台默认 GBK/cp936，中文日志会 UnicodeEncodeError 直接崩；强制 UTF-8 输出
+for _stream in (sys.stdout, sys.stderr):
+    try:
+        _stream.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:
+        pass
+
 HERE = pathlib.Path(__file__).parent
 
 

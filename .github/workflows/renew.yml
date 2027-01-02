@@ -52,6 +52,8 @@ jobs:
       # sing-box 也由 singbox_local.py 自动下载拉起（NODE_LINK 为空则直连）。
       - name: 🚀 运行续期脚本（Patchright，Windows 真实桌面）
         env:
+          PYTHONUTF8: "1"
+          PYTHONIOENCODING: utf-8
           PELLA_EMAIL: ${{ secrets.PELLA_EMAIL }}
           PELLA_PASSWORD: ${{ secrets.PELLA_PASSWORD }}
           PELLA_COOKIE: ${{ secrets.PELLA_COOKIE }}
@@ -87,7 +89,7 @@ jobs:
             Write-Host "No need to commit"
           } else {
             git commit -m "Update time $t"
-            git push origin "HEAD:${GITHUB_REF_NAME}" || Write-Host "推送失败，忽略"
+            git push origin "HEAD:$env:GITHUB_REF_NAME" || Write-Host "推送失败，忽略"
           }
 
       # 清理历史运行记录：只留本次运行，其余全删（不让记录堆积）。
