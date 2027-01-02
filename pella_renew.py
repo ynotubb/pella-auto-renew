@@ -695,7 +695,12 @@ def browser_gate_cutty(ctx, start_url, reward=24, timeout_s=300):
 
             # 等 ladder 解锁；Turnstile 未出 token 时精准点它的 iframe 勾选框（绝不误点广告 iframe）
             if info["disabled"] or (ref == "captcha" and info["token"] < 50):
-                if ref == "captcha" and info["token"] < 50:
+                # FR2 HAR 实证：挑战解决后会话 Cookie 承载验证态，countdown 只带 _token 也能过，
+                # token 不回填时按钮也会变可点——此时不能再死等 token，直接走提交。
+                if ref == "captcha" and info["token"] < 50 and not info["disabled"]:
+                    log("    [cuty] 挑战已解决（按钮可点、token 未回填），直接提交（会话 Cookie 验证路径）")
+                # 只在「按钮禁用且未出 token」时才点勾选框；其余情况落到下面的提交逻辑
+                if ref == "captcha" and info["token"] < 50 and info["disabled"]:
                     now2 = time.time()
                     try:
                         body_txt = page.evaluate("() => (document.body.innerText || '').slice(0, 2000)")
@@ -798,7 +803,9 @@ def browser_gate_cutty(ctx, start_url, reward=24, timeout_s=300):
                         except Exception as e:
                             log("    [cuty] Turnstile 点击异常:", str(e)[:80])
                 page.wait_for_timeout(1500)
-                continue
+                # 只有实际走了「未解决→点击」这条线才继续等；已解决/可提交的直接落到提交逻辑
+                if info["disabled"]:
+                    continue
 
             before_u = page.url
             mode = attempts % 3
