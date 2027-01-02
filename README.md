@@ -4,6 +4,11 @@ Pella.app 免费服务器自动续期：**Patchright** headed 浏览器走原生
 由 pella 续期页自己发续期请求，最后**回读 `/server/detailed` 对账**确认到期时间真的涨了。
 支持 `NODE_LINK` 填节点分享链接自动起本地 sing-box 作统一出口。
 
+> **运行环境：GitHub Actions 用 Windows runner（`windows-latest`）。**
+> CF 盾（Turnstile）对 Linux xvfb + CDP 合成点击不友好，Windows 真实桌面 +
+> PyAutoGUI 真实鼠标点击才容易过（参考 `katabump-renew` 的实证：`uc_gui_click_captcha`
+> 内部即 PyAutoGUI）。切回 CDP 点击排查时设 `PELLA_FORCE_CDP_CLICK=1`。
+
 - `singbox_local.py`：自动找/下载 sing-box（默认 `1.14.10`，缓存在 `~/.cache/pella-sb`）、自动挑空闲端口、
   `check` 校验、起本地 mixed 入站、实测出口（先轮换多个查 IP 站，查 IP 站被节点屏蔽时回退实测 `pella.app` 可达即放行），把本地代理地址写进环境变量 `PELLA_LOCAL_PROXY_URL`。
   浏览器走该出口；起不来直接报错退出（`exit 1`），不偷偷直连。

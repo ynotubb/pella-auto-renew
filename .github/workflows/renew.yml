@@ -21,7 +21,9 @@ concurrency:
 
 jobs:
   renew-pella:
-    runs-on: ubuntu-latest
+    # Windows 环境：CF 盾（Turnstile）对 Linux xvfb + CDP 合成点击不友好，
+    # 真实桌面 + PyAutoGUI 真实鼠标点击才容易过（参考 katabump-renew 的实证）。
+    runs-on: windows-latest
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@v6
@@ -35,21 +37,20 @@ jobs:
         uses: actions/cache@v4
         with:
           path: |
-            ~/.cache/ms-playwright
-            ~/.cache/pella-sb
+            %USERPROFILE%\AppData\Local\ms-playwright
+            %USERPROFILE%\.cache\pella-sb
           key: pella-patchright-sb-${{ runner.os }}-1
 
-      - name: 🛠️ 安装 Patchright 与 xdotool
+      - name: 🛠️ 安装 Patchright 与 PyAutoGUI
         run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq xdotool xvfb
-          pip install patchright
-          python -m patchright install --with-deps chromium
-          python -c "import patchright; print('patchright ok')"
+          python -m pip install --upgrade pip
+          pip install patchright pyautogui
+          python -m patchright install chromium
+          python -c "import patchright, pyautogui; print('patchright + pyautogui ok')"
 
       # 登录、读取、门禁、回读、回写 cookie/通知全在 renew_run.py 里；
       # sing-box 也由 singbox_local.py 自动下载拉起（NODE_LINK 为空则直连）。
-      - name: 🚀 运行续期脚本（Patchright）
+      - name: 🚀 运行续期脚本（Patchright，Windows 真实桌面）
         env:
           PELLA_EMAIL: ${{ secrets.PELLA_EMAIL }}
           PELLA_PASSWORD: ${{ secrets.PELLA_PASSWORD }}
@@ -60,7 +61,7 @@ jobs:
           NODE_LINK: ${{ secrets.NODE_LINK }}
           FORCE_DIRECT: ${{ github.event.inputs.direct == true && '1' || '' }}
         run: |
-          xvfb-run -a -s "-screen 0 1920x1080x24" python renew_run.py --once
+          python renew_run.py --once
 
       - name: 📷 上传失败截图
         if: failure()
@@ -75,20 +76,24 @@ jobs:
       # 定时提交时间戳，避免仓库 60 天无活动导致 GitHub 停用定时任务
       - name: 🕒 更新运行时间
         if: always()
+        shell: pwsh
         run: |
+          $t = (Get-Date).ToUniversalTime().AddHours(8).ToString('yyyy-MM-dd HH:mm:ss')
+          [System.IO.File]::WriteAllText("$PWD\time.txt", $t, (New-Object System.Text.UTF8Encoding($false)))
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
-          echo "$(TZ=Asia/Shanghai date +'%Y-%m-%d %H:%M:%S')" > time.txt
           git add time.txt
-          if git diff --cached --quiet; then
-            echo "No need to commit"
-          else
-            git commit -m "Update time $(TZ=Asia/Shanghai date +'%Y-%m-%d %H:%M:%S')"
-            git push origin "HEAD:${GITHUB_REF_NAME}" || echo "推送失败，忽略"
-          fi
+          if (git diff --cached --quiet) {
+            Write-Host "No need to commit"
+          } else {
+            git commit -m "Update time $t"
+            git push origin "HEAD:${GITHUB_REF_NAME}" || Write-Host "推送失败，忽略"
+          }
+
       # 清理历史运行记录：只留本次运行，其余全删（不让记录堆积）。
       - name: 🧹 清理历史运行记录
         if: always()
+        shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}

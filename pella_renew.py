@@ -496,6 +496,48 @@ SUBMIT_JS = "() => document.querySelector('#submit-button').click()"
 FORMSUBMIT_JS = "() => { const b = document.querySelector('#submit-button'); if (b && b.form) b.form.requestSubmit(b); else if (b) b.click(); }"
 RENEW_MARKER = "pella.app/renew/"  # 续期页 URL 特征（测试时可指向本地模拟页）
 
+# 窗口在屏幕上的位置与尺寸（供 Windows 真实鼠标点击换算屏幕坐标）
+_WININFO_JS = """
+() => {
+    return {
+        sx: window.screenX || 0,
+        sy: window.screenY || 0,
+        oh: window.outerHeight,
+        ih: window.innerHeight
+    };
+}
+"""
+
+
+def win_gui_click(page, cx, cy):
+    """Windows 真实桌面鼠标点击（PyAutoGUI）。
+
+    CF 盾对 CDP 合成点击（Input.dispatchMouseEvent）敏感，参考项目 katabump-renew
+    实证：真实 OS 级鼠标点击（uc_gui_click_captcha 内部即 PyAutoGUI）才容易过。
+    页面坐标 -> 屏幕坐标：加窗口原点 + 浏览器顶部工具栏高度（outerHeight - innerHeight）。
+    返回 True 表示走了 GUI 点击；False 表示不可用（调用方退回 CDP 鼠标）。
+    """
+    try:
+        import pyautogui
+    except Exception:
+        return False
+    try:
+        wi = page.evaluate(_WININFO_JS) or {}
+        sx = int(wi.get("sx") or 0)
+        sy = int(wi.get("sy") or 0)
+        bar = max(0, int(wi.get("oh") or 0) - int(wi.get("ih") or 0))
+        ax = int(cx + sx)
+        ay = int(cy + sy + bar)
+        pyautogui.FAILSAFE = False
+        pyautogui.PAUSE = 0.05
+        pyautogui.moveTo(ax, ay, duration=0.4)
+        time.sleep(0.15)
+        pyautogui.click(button="left")
+        time.sleep(0.1)
+        return True
+    except Exception:
+        return False
+
 # CI 无 GPU，WebGL 会暴露 SwiftShader——这是 Turnstile 判定机器人最重的信号之一。
 # 用 init script 覆盖到所有 frame（含 Turnstile iframe 内部采集点），伪装成真实独显。
 WEBGL_SPOOF_JS = """
@@ -791,12 +833,16 @@ def browser_gate_cutty(ctx, start_url, reward=24, timeout_s=300):
                                             src_host = ""
                                         break
                             if box:
-                                # 精准点 Turnstile iframe 勾选框中心（对齐参考仓的 CDP 鼠标点击，稳定快速）
+                                # 精准点 Turnstile iframe 勾选框中心
                                 cx = box["x"] + 22
                                 cy = box["y"] + box["height"] / 2
-                                page.mouse.move(cx, cy, steps=4)
-                                page.mouse.click(cx, cy, delay=80)
-                                way = f"mouse({cx:.0f},{cy:.0f})"
+                                if (os.name == "nt" and os.environ.get("PELLA_FORCE_CDP_CLICK") != "1"
+                                        and win_gui_click(page, cx, cy)):
+                                    way = f"gui({cx:.0f},{cy:.0f})"
+                                else:
+                                    page.mouse.move(cx, cy, steps=4)
+                                    page.mouse.click(cx, cy, delay=80)
+                                    way = f"mouse({cx:.0f},{cy:.0f})"
                                 ts_clicks += 1
                                 log(f"    [cuty] 点 Turnstile 勾选框（第 {ts_clicks} 次，state={cap_state}，{way}）"
                                     f" iframe={src_host} box=({box['x']:.0f},{box['y']:.0f},{box['width']:.0f}x{box['height']:.0f})")
